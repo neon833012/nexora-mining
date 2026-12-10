@@ -32,6 +32,31 @@ class NeonApiService {
     return false;
   }
 
+  private getAdminHeaders(extraHeaders: Record<string, string> = {}): Record<string, string> {
+    let token = '';
+    let adminId = '';
+    try {
+      token = localStorage.getItem('neon_admin_session_token') || '';
+      adminId = localStorage.getItem('neon_admin_id') || '';
+    } catch {}
+    return {
+      ...extraHeaders,
+      ...(token ? { 'X-Admin-Token': token, Authorization: `Bearer ${token}` } : {}),
+      ...(adminId ? { 'X-Admin-Id': adminId } : {})
+    };
+  }
+
+  async lookupMember(identifier: string): Promise<{ success: boolean; user?: { id: string; name: string }; message?: string }> {
+    const clean = (identifier || '').trim();
+    if (!clean) return { success: false, message: 'Identifier required' };
+    try {
+      const res = await fetch(`${this.baseUrl}/api/users/lookup?identifier=${encodeURIComponent(clean)}`);
+      return await res.json();
+    } catch (err: any) {
+      return { success: false, message: err.message };
+    }
+  }
+
   /**
    * Health check to detect if backend is reachable
    */
@@ -945,7 +970,8 @@ class NeonApiService {
     }
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/trigger-yield`, {
-        method: 'POST'
+        method: 'POST',
+        headers: this.getAdminHeaders()
       });
       return await res.json();
     } catch (err: any) {
@@ -969,7 +995,9 @@ class NeonApiService {
     }
 
     try {
-      const res = await fetch(`${this.baseUrl}/api/admin/users?search=${encodeURIComponent(search)}`);
+      const res = await fetch(`${this.baseUrl}/api/admin/users?search=${encodeURIComponent(search)}`, {
+        headers: this.getAdminHeaders()
+      });
       const data = await res.json();
       if (Array.isArray(data?.users)) {
         data.users = data.users.map((u: any) => normalizeUserAccount(u));
@@ -988,7 +1016,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/users/toggle-status`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ userId, status })
       });
       return await res.json();
@@ -1017,7 +1045,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/users/adjust-balance`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -1035,7 +1063,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/users/delete`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ userId, email })
       });
       return await res.json();
@@ -1052,7 +1080,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/users/purge-all`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' })
       });
       return await res.json();
     } catch (err: any) {
@@ -1069,7 +1097,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/users/purge-inactive`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' })
       });
       return await res.json();
     } catch (err: any) {
@@ -1087,7 +1115,7 @@ class NeonApiService {
     }
     try {
       const url = status ? `${this.baseUrl}/api/admin/withdrawals?status=${encodeURIComponent(status)}` : `${this.baseUrl}/api/admin/withdrawals`;
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: this.getAdminHeaders() });
       return await res.json();
     } catch (err: any) {
       return { success: false, message: err.message };
@@ -1107,7 +1135,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/withdrawals/action`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -1121,7 +1149,9 @@ class NeonApiService {
       return { success: true, deposits: localStore.getOrders() };
     }
     try {
-      const res = await fetch(`${this.baseUrl}/api/admin/deposits`);
+      const res = await fetch(`${this.baseUrl}/api/admin/deposits`, {
+        headers: this.getAdminHeaders()
+      });
       return await res.json();
     } catch (err: any) {
       return { success: false, message: err.message };
@@ -1138,10 +1168,10 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/settings?role=${encodeURIComponent(adminRole)}`, {
         method: 'POST',
-        headers: {
+        headers: this.getAdminHeaders({
           'Content-Type': 'application/json',
           'X-Admin-Role': adminRole
-        },
+        }),
         body: JSON.stringify({ ...settings, adminRole, role: adminRole })
       });
       return await res.json();
@@ -1198,7 +1228,9 @@ class NeonApiService {
       return { success: true, sessions: [] };
     }
     try {
-      const res = await fetch(`${this.baseUrl}/api/admin/chats`);
+      const res = await fetch(`${this.baseUrl}/api/admin/chats`, {
+        headers: this.getAdminHeaders()
+      });
       return await res.json();
     } catch (err: any) {
       return { success: false, message: err.message };
@@ -1212,7 +1244,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/chats/reply`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -1228,7 +1260,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/chats/resolve`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ sessionId, resolutionMessage })
       });
       return await res.json();
@@ -1244,7 +1276,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/chats/close`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ sessionId })
       });
       return await res.json();
@@ -1260,7 +1292,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/chats/clear-all`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' })
       });
       return await res.json();
     } catch (err: any) {
@@ -1296,7 +1328,9 @@ class NeonApiService {
       return { success: true, subadmins: subs };
     }
     try {
-      const res = await fetch(`${this.baseUrl}/api/admin/subadmins`);
+      const res = await fetch(`${this.baseUrl}/api/admin/subadmins`, {
+        headers: this.getAdminHeaders()
+      });
       return await res.json();
     } catch (err: any) {
       return { success: false, message: err.message, subadmins: [] };
@@ -1336,7 +1370,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/subadmins/create`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -1352,7 +1386,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/subadmins/delete`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -1508,7 +1542,9 @@ class NeonApiService {
       return { success: true, tickets: [] };
     }
     try {
-      const res = await fetch(`${this.baseUrl}/api/admin/tickets`);
+      const res = await fetch(`${this.baseUrl}/api/admin/tickets`, {
+        headers: this.getAdminHeaders()
+      });
       return await res.json();
     } catch (err: any) {
       return { success: false, message: err.message, tickets: [] };
@@ -1522,7 +1558,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/tickets/reply`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -1537,7 +1573,8 @@ class NeonApiService {
     }
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/tickets/${ticketId}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: this.getAdminHeaders()
       });
       return await res.json();
     } catch (err: any) {
@@ -1571,7 +1608,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/broadcasts/create`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -1620,7 +1657,8 @@ class NeonApiService {
     }
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/broadcasts/${id}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: this.getAdminHeaders()
       });
       return await res.json();
     } catch (err: any) {
@@ -1630,7 +1668,9 @@ class NeonApiService {
 
   async getCircuitBreakerStatus(force = false) {
     try {
-      const res = await fetch(`${this.baseUrl}/api/admin/circuit-breaker?force=${force}`);
+      const res = await fetch(`${this.baseUrl}/api/admin/circuit-breaker?force=${force}`, {
+        headers: this.getAdminHeaders()
+      });
       return await res.json();
     } catch (err: any) {
       return { success: false, message: err.message };
@@ -1641,7 +1681,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/admin/circuit-breaker/toggle`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params || {})
       });
       return await res.json();

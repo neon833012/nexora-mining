@@ -250,6 +250,7 @@ export const AdminSystemPortal: React.FC<Props> = ({
         setIsAdminAuthenticated(true);
         setIsAuthenticating(false);
         onSelectRole(role);
+        if (onRefreshMiners) onRefreshMiners();
         setActionNotice(`✓ ${role === 'superadmin' ? 'Authenticated as Super Admin (Full Control)' : `Welcome back, ${name}`}`);
         setTimeout(() => setActionNotice(null), 4000);
         return;
@@ -799,11 +800,14 @@ export const AdminSystemPortal: React.FC<Props> = ({
     return amt;
   };
 
-  // DEPOSITS & PLAN PURCHASES LEDGER (Strictly real external on-chain crypto, zero P2P internal transfers)
+  // DEPOSITS & PLAN PURCHASES LEDGER (Strictly confirmed real external on-chain crypto, zero pending/P2P)
   const safeDepositsList = useMemo(() => {
-    return (safeAdminOrders || []).filter(
-      (o) => o.paymentMethod !== 'p2p' && !o.planName?.toLowerCase().includes('p2p') && o.planId !== 'p2p_transfer'
-    );
+    return (safeAdminOrders || []).filter((o) => {
+      const status = String(o.status || '').toLowerCase();
+      const isConfirmed = status === 'completed' || status === 'confirmed' || status === 'settled';
+      const isNotP2p = o.paymentMethod !== 'p2p' && !o.planName?.toLowerCase().includes('p2p') && o.planId !== 'p2p_transfer';
+      return isConfirmed && isNotP2p;
+    });
   }, [safeAdminOrders]);
 
   // Platform Inflow is strictly external funds deposited via BEP-20 / Plans Bought.
@@ -3997,14 +4001,24 @@ export const AdminSystemPortal: React.FC<Props> = ({
                                     <Copy className="w-3 h-3 text-gray-500" />
                                   </button>
                                 ) : (
-                                  <span className="text-gray-500">Confirmed</span>
+                                  <span className="text-gray-500">N/A</span>
                                 )}
                               </td>
                               <td className="py-3 px-3 text-right">
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 font-bold text-[9.5px] border border-emerald-500/30">
-                                  <Check className="w-2.5 h-2.5" />
-                                  <span>Completed</span>
-                                </span>
+                                {(() => {
+                                  const st = String(order.status || '').toLowerCase();
+                                  const isDone = st === 'completed' || st === 'confirmed' || st === 'settled';
+                                  return isDone ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 font-bold text-[9.5px] border border-emerald-500/30">
+                                      <Check className="w-2.5 h-2.5" />
+                                      <span>Completed</span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 font-bold text-[9.5px] border border-amber-500/30">
+                                      <span>{order.status || 'Pending'}</span>
+                                    </span>
+                                  );
+                                })()}
                               </td>
                             </tr>
                           );

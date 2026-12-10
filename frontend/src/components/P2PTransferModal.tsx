@@ -76,14 +76,11 @@ export const P2PTransferModal: React.FC<Props> = ({
     setIsCheckingLive(true);
     const timer = setTimeout(async () => {
       try {
-        const res = await nexoraApi.getAdminUsers(cleanRecipientId);
-        if (isMounted && res?.success && Array.isArray(res.users)) {
-          const found = res.users.find(
-            (u: any) =>
-              (u.id && u.id.toUpperCase() === cleanRecipientId) ||
-              (u.name && u.name.toUpperCase() === cleanRecipientId)
-          );
-          setLiveVerifiedUser(found || null);
+        const res = await nexoraApi.lookupMember(cleanRecipientId);
+        if (isMounted && res?.success && res.user) {
+          setLiveVerifiedUser(res.user);
+        } else if (isMounted) {
+          setLiveVerifiedUser(null);
         }
       } catch (e) {
         // live lookup fallback
@@ -127,17 +124,10 @@ export const P2PTransferModal: React.FC<Props> = ({
     if (!targetUser) {
       setIsCheckingLive(true);
       try {
-        const res = await nexoraApi.getAdminUsers(cleanRecipientId);
-        if (res?.success && Array.isArray(res.users)) {
-          const found = res.users.find(
-            (u: any) =>
-              (u.id && u.id.toUpperCase() === cleanRecipientId) ||
-              (u.name && u.name.toUpperCase() === cleanRecipientId)
-          );
-          if (found) {
-            targetUser = found;
-            setLiveVerifiedUser(found);
-          }
+        const res = await nexoraApi.lookupMember(cleanRecipientId);
+        if (res?.success && res.user) {
+          targetUser = res.user;
+          setLiveVerifiedUser(res.user);
         }
       } catch (err) {
         // allow server to validate

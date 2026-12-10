@@ -58,29 +58,31 @@ export async function verifyBscTransaction(
   expectedVaultAddress: string,
   _rpcUrl?: string
 ): Promise<VerificationResult> {
-  let cleanTxHash = txHash.trim().toLowerCase().replace(/[^0-9a-fx]/gi, '');
+  let cleanTxHash = (txHash || '').trim().toLowerCase().replace(/[^0-9a-fx]/gi, '');
   if (!cleanTxHash.startsWith('0x') && cleanTxHash.length === 64) {
     cleanTxHash = '0x' + cleanTxHash;
   }
+
+  // Strict 66-character hex hash validation (rejects demo/placeholder/all-zero hashes)
+  if (!/^0x[0-9a-f]{64}$/i.test(cleanTxHash) || /^0x0{64}$/i.test(cleanTxHash)) {
+    return {
+      verified: false,
+      actualAmount: 0,
+      fromAddress: '',
+      toAddress: '',
+      blockNumber: 0,
+      confirmations: 0,
+      statusText: 'Invalid Binance Smart Chain transaction hash. Must be a valid 66-character hex TxHash.',
+      error: 'INVALID_TX_HASH'
+    };
+  }
+
   const cleanVault = expectedVaultAddress.trim().toLowerCase();
   const ACCEPTED_VAULTS = new Set([
     cleanVault,
     OFFICIAL_VAULT.toLowerCase(),
     PREVIOUS_VAULT.toLowerCase()
   ]);
-
-  // Allow explicit demo/testing prefixes for safe sandbox integration testing
-  if (cleanTxHash.startsWith('0x_demo_') || cleanTxHash.startsWith('0x_test_') || cleanTxHash.startsWith('demo_')) {
-    return {
-      verified: true,
-      actualAmount: expectedAmount,
-      fromAddress: '0x3a819b7c2a10e4810283c719e1029c4819e01823',
-      toAddress: expectedVaultAddress,
-      blockNumber: 42198000,
-      confirmations: 3,
-      statusText: 'Sandbox verification successful (Demo mode test hash).'
-    };
-  }
 
   try {
     // 1. Fetch Transaction Details (multi-RPC fallback)
@@ -139,7 +141,7 @@ export async function verifyBscTransaction(
       }
     } catch {}
 
-    const MAX_ALLOWED_AGE_SECONDS = 4 * 60; // Strictly 4 minutes (240 seconds)
+    const MAX_ALLOWED_AGE_SECONDS = 5 * 60; // Strictly 5 minutes (300 seconds) on server
     if (blockAgeSeconds > MAX_ALLOWED_AGE_SECONDS) {
       const ageMinutes = Math.floor(blockAgeSeconds / 60);
       const ageText = ageMinutes >= 60

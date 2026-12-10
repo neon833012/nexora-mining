@@ -1367,20 +1367,28 @@ export const App: React.FC = () => {
 
   // Live Cloudflare D1 Backend Data Synchronization
   useEffect(() => {
-    // Platform settings & member directory synced on mount for seamless P2P & platform functions
+    // Platform settings synced on mount (admin directory fetched strictly inside authenticated Admin Portal)
     fetchPlatformSettings();
-    fetchLiveAdminUsers();
-  }, [fetchPlatformSettings, fetchLiveAdminUsers]);
+  }, [fetchPlatformSettings]);
 
-  // Synchronize admin data ONLY when Admin Portal is actively opened by admin
+  // Synchronize admin data ONLY when Admin Portal is actively opened and authenticated
   useEffect(() => {
     if (!showAdminPortal) return;
+    let hasAdminToken = false;
+    try {
+      hasAdminToken = Boolean(localStorage.getItem('neon_admin_session_token'));
+    } catch {}
+    if (!hasAdminToken) return;
     fetchLiveAdminUsers();
     fetchLiveAdminWithdrawals();
     const syncInterval = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        fetchLiveAdminUsers();
-        fetchLiveAdminWithdrawals();
+        try {
+          if (localStorage.getItem('neon_admin_session_token')) {
+            fetchLiveAdminUsers();
+            fetchLiveAdminWithdrawals();
+          }
+        } catch {}
       }
     }, 60000); // 60s instead of 12s, saving 95%+ D1 row reads
     return () => clearInterval(syncInterval);
@@ -2442,8 +2450,8 @@ export const App: React.FC = () => {
 
     // Synchronize subscription & active mining power directly with Cloudflare D1 database
     // NOTE: subscribePlan handles everything atomically in D1 (active_mining_power + deduction).
-    // Do NOT call adjustUserBalance here - it causes double-credit (2x staking amount).
-    if (activeUser && !isTestAccount(activeUser, activeUser, userEmail)) {
+    // For bep20_chain, PlanCheckoutModal already verified & invoked subscribePlan before calling onConfirmSuccess.
+    if (activeUser && paymentMethod !== 'bep20_chain' && !isTestAccount(activeUser, activeUser, userEmail)) {
       nexoraApi.subscribePlan({
         userId: activeUser,
         planId: plan.id,
@@ -2453,14 +2461,18 @@ export const App: React.FC = () => {
         durationDays: plan.durationDays || 365,
         compoundingEnabled: true,
         fundPin: userFundPassword || '123456',
-        paymentMethod: paymentMethod === 'bep20_chain' ? 'crypto' : 'internal',
+        paymentMethod: 'internal',
         txHash: txHash,
-        isDirectPayment: paymentMethod === 'bep20_chain'
+        isDirectPayment: false
       }).then((res) => {
         if (res && res.alreadyClaimed) {
           showToast(`🚫 ${res.message}`);
         }
-        fetchLiveAdminUsers();
+        try {
+          if (localStorage.getItem('neon_admin_session_token')) {
+            fetchLiveAdminUsers();
+          }
+        } catch {}
       }).catch(() => {});
     }
 
@@ -5130,7 +5142,10 @@ export const App: React.FC = () => {
             onDeleteUser={handleDeleteUser}
             onPurgeInactiveUsers={handlePurgeInactiveUsers}
             onClearAllUsers={handleClearAllUsers}
-            onRefreshMiners={fetchLiveAdminUsers}
+            onRefreshMiners={() => {
+              fetchLiveAdminUsers();
+              fetchLiveAdminWithdrawals();
+            }}
             onResetAllData={() => {
               // Clear all localStorage keys (keep neon_used_tx_hashes permanently intact)
               const keysToRemove = [

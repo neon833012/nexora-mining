@@ -3,18 +3,18 @@ import { cors } from 'hono/cors';
 import { verifyBscTransaction } from './blockchain';
 import { handleDailyYieldCron, Env } from './cron';
 
-const app = new Hono<{ Bindings: Env }>();
+const app = new Hono<{ Bindings: Env; Variables: { adminRole: string; adminId: string } }>();
 
 // Enable Global CORS for frontend client interactions
 app.use('*', cors({
   origin: '*',
   allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Admin-Role', 'x-admin-role', '*'],
+  allowHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Admin-Role', 'x-admin-role', 'X-Admin-Token', 'x-admin-token', 'X-Admin-Id', 'x-admin-id', '*'],
   exposeHeaders: ['Content-Length'],
   maxAge: 86400,
 }));
 
-// Auto-migrate schema to guarantee orc_balance and total_orc_income exist in Cloudflare D1
+// Auto-migrate schema to guarantee orc_balance, total_orc_income, and admin session columns exist in Cloudflare D1
 let schemaMigrated = false;
 async function ensureDatabaseSchema(db: D1Database) {
   if (schemaMigrated) return;
@@ -26,6 +26,16 @@ async function ensureDatabaseSchema(db: D1Database) {
   try {
     await db.exec(`
       ALTER TABLE wallets ADD COLUMN total_orc_income REAL DEFAULT 0.0;
+    `);
+  } catch {}
+  try {
+    await db.exec(`
+      ALTER TABLE admins ADD COLUMN session_token TEXT;
+    `);
+  } catch {}
+  try {
+    await db.exec(`
+      ALTER TABLE admins ADD COLUMN last_active DATETIME;
     `);
   } catch {}
   schemaMigrated = true;
@@ -213,6 +223,33 @@ app.use('*', async (c, next) => {
         }, 503);
       }
     }
+  }
+
+  // 4. Admin Session Token Authentication Guard for all protected /api/admin/* endpoints
+  const PUBLIC_ADMIN_PATHS = new Set(['/api/admin/login', '/api/admin/verify-session', '/api/admin/logout']);
+  if (isAdmin && !PUBLIC_ADMIN_PATHS.has(path)) {
+    const authHeader = c.req.header('Authorization') || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const adminToken = (c.req.header('X-Admin-Token') || c.req.header('x-admin-token') || bearerToken || '').trim();
+    if (!adminToken) {
+      return c.json({
+        success: false,
+        sessionInvalidated: true,
+        message: 'Admin authentication required. Please sign in to the Admin Console.'
+      }, 401);
+    }
+    const adminRow = await c.env.DB.prepare(
+      'SELECT id, role, session_token FROM admins WHERE session_token = ? LIMIT 1'
+    ).bind(adminToken).first() as any;
+    if (!adminRow || !adminRow.session_token || adminRow.session_token !== adminToken) {
+      return c.json({
+        success: false,
+        sessionInvalidated: true,
+        message: 'Admin session expired or invalid. Please re-authenticate.'
+      }, 401);
+    }
+    c.set('adminRole', adminRow.role || 'subadmin');
+    c.set('adminId', adminRow.id);
   }
 
   await next();
@@ -669,6 +706,38 @@ app.get('/api/auth/me', async (c) => {
       },
       wallet,
       sessionToken: userRecord.session_token
+    });
+  } catch (err: any) {
+    return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);
+  }
+});
+
+// Safe Public Member Lookup for P2P Recipient Verification (Exposes ONLY id and name)
+app.get('/api/users/lookup', async (c) => {
+  try {
+    const identifier = (c.req.query('identifier') || '').trim();
+    if (!identifier) {
+      return c.json({ success: false, message: 'Identifier is required' }, 400);
+    }
+
+    const member = await c.env.DB.prepare(
+      `SELECT id, name FROM users
+       WHERE (role = 'user' OR role IS NULL OR role = '')
+         AND (status = 'active' OR status IS NULL)
+         AND (UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?))
+       LIMIT 1`
+    ).bind(identifier, identifier).first() as any;
+
+    if (!member) {
+      return c.json({ success: false, message: 'Member not found' }, 404);
+    }
+
+    return c.json({
+      success: true,
+      user: {
+        id: member.id,
+        name: member.name
+      }
     });
   } catch (err: any) {
     return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);
@@ -1399,7 +1468,7 @@ app.post('/api/tx/check-claimable', async (c) => {
   }
 });
 
-// Dedicated Atomic Claim Endpoint for BEP-20 USDT Deposits
+// Dedicated Atomic Claim Endpoint for BEP-20 USDT Deposits (Strict Server-Side On-Chain Verification)
 app.post('/api/tx/claim-deposit', async (c) => {
   try {
     const { userId, txHash, amount, network = 'BEP-20' } = await c.req.json();
@@ -1408,21 +1477,11 @@ app.post('/api/tx/claim-deposit', async (c) => {
     }
 
     const cleanTx = String(txHash).trim().toLowerCase();
-    if (!cleanTx.startsWith('0x') || cleanTx.length !== 66) {
-      return c.json({ success: false, message: 'Invalid 66-character transaction hash. Must start with 0x and have exactly 66 characters.' }, 400);
+    if (!/^0x[0-9a-f]{64}$/i.test(cleanTx) || /^0x0{64}$/i.test(cleanTx)) {
+      return c.json({ success: false, message: 'Invalid 66-character transaction hash. Must be a valid 66-character hex TxHash starting with 0x.' }, 400);
     }
 
-    let numAmount = Number(amount);
-    // Automatic Plan Tier Normalization:
-    // If a user sends e.g. 19.97 or 19.98 USDT for a $20 plan (or similar due to BSC network gas/exchange fee deductions),
-    // normalize it to the exact plan tier ($20.00) everywhere across user wallet, transactions ledger, and admin inflow.
-    const PLAN_TIERS = [20, 60, 120, 250, 500, 1500, 3000, 5000, 10000];
-    for (const tier of PLAN_TIERS) {
-      if (numAmount >= tier - 0.50 && numAmount <= tier + 0.10) {
-        numAmount = tier;
-        break;
-      }
-    }
+    const requestedAmount = Number(amount);
 
     // 1. Strict Anti-Replay Check
     const existingClaim = await c.env.DB.prepare(
@@ -1446,13 +1505,39 @@ app.post('/api/tx/claim-deposit', async (c) => {
       }, 409);
     }
 
-    // 2. Fetch or resolve effective user ID
+    // 2. Verify registered user exists
     const cleanUserId = String(userId).trim();
     const user = await c.env.DB.prepare(
       'SELECT id, upline_code FROM users WHERE UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?) LIMIT 1'
     ).bind(cleanUserId, cleanUserId).first() as any;
 
-    const effectiveUserId = user?.id || cleanUserId;
+    if (!user) {
+      return c.json({ success: false, message: 'User account not found.' }, 404);
+    }
+    const effectiveUserId = user.id;
+
+    // 3. Mandatory Server-Side On-Chain Verification against BNB Smart Chain RPC
+    const vaultSetting = await c.env.DB.prepare("SELECT value FROM platform_settings WHERE key = 'vault_address'").first() as any;
+    const vaultAddress = (vaultSetting?.value || c.env.VAULT_ADDRESS || '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d').trim();
+    const rpcUrl = c.env.BSC_RPC_URL || 'https://bsc-dataseed1.binance.org/';
+    const verification = await verifyBscTransaction(cleanTx, requestedAmount, vaultAddress, rpcUrl);
+
+    if (!verification.verified || verification.actualAmount < 9.5) {
+      return c.json({
+        success: false,
+        message: verification.statusText || 'On-chain BSC verification failed. Transaction could not be confirmed.',
+        error: verification.error
+      }, 400);
+    }
+
+    let numAmount = Number(verification.actualAmount);
+    const PLAN_TIERS = [20, 50, 150, 350, 700, 1500, 3000];
+    for (const tier of PLAN_TIERS) {
+      if (numAmount >= tier - 0.50 && numAmount <= tier + 0.10) {
+        numAmount = tier;
+        break;
+      }
+    }
 
     // Ensure wallet exists for user
     await c.env.DB.prepare(
@@ -1482,8 +1567,8 @@ app.post('/api/tx/claim-deposit', async (c) => {
       // Deposit orders record
       c.env.DB.prepare(
         `INSERT INTO deposit_orders (order_id, user_id, amount, token, network, vault_address, tx_hash, block_confirmations, status, confirmed_at)
-         VALUES (?, ?, ?, 'USDT', ?, ?, ?, 3, 'confirmed', CURRENT_TIMESTAMP)`
-      ).bind(orderId, effectiveUserId, numAmount, network, c.env.VAULT_ADDRESS || '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d', cleanTx)
+         VALUES (?, ?, ?, 'USDT', ?, ?, ?, ?, 'confirmed', CURRENT_TIMESTAMP)`
+      ).bind(orderId, effectiveUserId, numAmount, network, vaultAddress, cleanTx, verification.confirmations || 3)
     ];
 
     await c.env.DB.batch(batchStatements);
@@ -1530,20 +1615,23 @@ app.post('/api/deposit/verify-tx', async (c) => {
 
     // 2. Prevent Replay Attack: check if this txHash was already used anywhere
     const cleanTx = txHash.trim().toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/i.test(cleanTx) || /^0x0{64}$/i.test(cleanTx)) {
+      return c.json({ success: false, message: 'Invalid 66-character hex transaction hash.' }, 400);
+    }
     const duplicateClaim = await c.env.DB.prepare(
       'SELECT tx_hash, claimed_by_user FROM claimed_tx_hashes WHERE LOWER(tx_hash) = ? LIMIT 1'
     ).bind(cleanTx).first() as any;
 
     const duplicateTx = await c.env.DB.prepare(
+      'SELECT order_id, user_id FROM transactions WHERE LOWER(tx_hash) = ? LIMIT 1'
+    ).bind(cleanTx).first() as any;
+
+    const duplicateOrder = await c.env.DB.prepare(
       'SELECT order_id, user_id FROM deposit_orders WHERE LOWER(tx_hash) = ? AND status = "confirmed" LIMIT 1'
     ).bind(cleanTx).first() as any;
 
-    const duplicateLedger = await c.env.DB.prepare(
-      'SELECT id, user_id FROM transactions WHERE LOWER(tx_hash) = ? LIMIT 1'
-    ).bind(cleanTx).first() as any;
-
-    if (duplicateClaim || duplicateTx || duplicateLedger) {
-      const owner = duplicateClaim?.claimed_by_user || duplicateTx?.user_id || duplicateLedger?.user_id || 'another member';
+    if (duplicateClaim || duplicateOrder || duplicateTx) {
+      const owner = duplicateClaim?.claimed_by_user || duplicateOrder?.user_id || duplicateTx?.user_id || 'another member';
       return c.json({
         success: false,
         alreadyClaimed: true,
@@ -1552,11 +1640,11 @@ app.post('/api/deposit/verify-tx', async (c) => {
     }
 
     // 3. Verify directly on BNB Smart Chain via RPC
-    const vaultAddress = order.vault_address || c.env.VAULT_ADDRESS;
+    const vaultAddress = order.vault_address || c.env.VAULT_ADDRESS || '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d';
     const rpcUrl = c.env.BSC_RPC_URL || 'https://bsc-dataseed1.binance.org/';
-    const verification = await verifyBscTransaction(txHash, order.amount, vaultAddress, rpcUrl);
+    const verification = await verifyBscTransaction(cleanTx, order.amount, vaultAddress, rpcUrl);
 
-    if (!verification.verified) {
+    if (!verification.verified || verification.actualAmount <= 0) {
       return c.json({
         success: false,
         message: verification.statusText,
@@ -1565,12 +1653,12 @@ app.post('/api/deposit/verify-tx', async (c) => {
       }, 400);
     }
 
-    // 4. Verification PASSED: Credit user deposit wallet and record transaction in atomic batch
+    // 4. Verification PASSED: Credit user deposit wallet using on-chain verified amount
     const effectiveUserId = userId || order.user_id;
     const txId = `TX-DEP-${Date.now().toString().slice(-6)}`;
 
-    let creditAmount = Number(order.amount);
-    const PLAN_TIERS = [20, 60, 120, 250, 500, 1500, 3000, 5000, 10000];
+    let creditAmount = Number(verification.actualAmount);
+    const PLAN_TIERS = [20, 50, 150, 350, 700, 1500, 3000];
     for (const tier of PLAN_TIERS) {
       if (creditAmount >= tier - 0.50 && creditAmount <= tier + 0.10) {
         creditAmount = tier;
@@ -1696,16 +1784,22 @@ app.post('/api/deposit/verify-tx', async (c) => {
 // ============================================================================
 // 4. Mining Contract Subscription / Buying Plans
 // ============================================================================
+const AUTHORITATIVE_PLANS: Record<number, { planId: string; planName: string; rate: number }> = {
+  20: { planId: 'plan_20', planName: 'Neon Lite', rate: 1.0 },
+  50: { planId: 'plan_50', planName: 'Cryptera', rate: 1.1 },
+  150: { planId: 'plan_150', planName: 'Novacore', rate: 1.2 },
+  350: { planId: 'plan_350', planName: 'Hypervex', rate: 1.35 },
+  700: { planId: 'plan_700', planName: 'Vantamine', rate: 1.5 },
+  1500: { planId: 'plan_1500', planName: 'Nexhash', rate: 1.7 },
+  3000: { planId: 'plan_3000', planName: 'OmegaVIP', rate: 2.0 },
+};
+
 app.post('/api/plans/subscribe', async (c) => {
   try {
     const body = await c.req.json();
     const {
       userId,
-      planId,
-      planName,
       amount,
-      dailyRatePercent = 1.0,
-      durationDays = 365,
       compoundingEnabled = true,
       fundPin
     } = body;
@@ -1714,28 +1808,41 @@ app.post('/api/plans/subscribe', async (c) => {
       return c.json({ success: false, message: 'Valid userId and plan amount are required' }, 400);
     }
 
+    const planCost = Number(amount);
+    const authPlan = AUTHORITATIVE_PLANS[planCost];
+    if (!authPlan) {
+      return c.json({ success: false, message: 'Invalid mining plan tier selected.' }, 400);
+    }
+
+    const planId = authPlan.planId;
+    const planName = authPlan.planName;
+    const dailyRatePercent = authPlan.rate;
+    const durationDays = 365;
+
     const lockKey = `sub_plan_${String(userId).toUpperCase()}`;
     if (!acquireUserActionLock(lockKey, 3000)) {
       return c.json({ success: false, message: 'Plan purchase already in progress. Please wait a moment.' }, 429);
     }
 
-    // Verify User Fund PIN
-    const user = await c.env.DB.prepare('SELECT fund_pin FROM users WHERE id = ?').bind(userId).first() as any;
+    // Verify User & Fund PIN
+    const user = await c.env.DB.prepare('SELECT id, fund_pin, fund_pin_set FROM users WHERE UPPER(id) = UPPER(?) LIMIT 1').bind(userId).first() as any;
     if (!user) {
       return c.json({ success: false, message: 'User not found' }, 404);
     }
-    if (fundPin && user.fund_pin && user.fund_pin !== fundPin) {
+    const effectiveUserId = user.id;
+    const isCryptoDirect = body.paymentMethod === 'crypto' || body.paymentMethod === 'bep20' || body.isDirectPayment === true;
+
+    if (!isCryptoDirect && user.fund_pin_set === 1 && user.fund_pin && user.fund_pin !== String(fundPin || '')) {
       return c.json({ success: false, message: 'Incorrect 6-digit Fund Security PIN' }, 403);
     }
 
     // Check user deposit balance & existing active contract
-    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE user_id = ?').bind(userId).first() as any;
-    const planCost = Number(amount);
+    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE user_id = ?').bind(effectiveUserId).first() as any;
 
     // Enforce SINGLE ACTIVE PLAN RULE
     const existingActiveContract = await c.env.DB.prepare(
       'SELECT * FROM mining_contracts WHERE user_id = ? AND status = "active"'
-    ).bind(userId).first() as any;
+    ).bind(effectiveUserId).first() as any;
 
     let isUpgrade = false;
     let chargedAmount = planCost;
@@ -1762,8 +1869,6 @@ app.post('/api/plans/subscribe', async (c) => {
       }
     }
 
-    const isCryptoDirect = body.paymentMethod === 'crypto' || body.paymentMethod === 'bep20' || body.isDirectPayment === true;
-
     if (!isCryptoDirect && (!wallet || wallet.deposit_balance < chargedAmount)) {
       return c.json({
         success: false,
@@ -1771,13 +1876,19 @@ app.post('/api/plans/subscribe', async (c) => {
       }, 400);
     }
 
-    const contractId = `contract_${Date.now().toString().slice(-8)}`;
-    const dailyYield = Number((planCost * (Number(dailyRatePercent) / 100)).toFixed(4));
-    const txId = `PLAN-${Date.now().toString().slice(-6)}`;
-
-    // Anti-Replay: Prevent reusing 66-character TxHash across multiple accounts
+    // Mandatory On-Chain Verification for Direct Crypto / BEP-20 Plan Subscriptions
     const cleanProvidedTx = body.txHash ? String(body.txHash).trim().toLowerCase() : null;
-    if (cleanProvidedTx && cleanProvidedTx.startsWith('0x') && cleanProvidedTx.length === 66) {
+    const vaultSetting = await c.env.DB.prepare("SELECT value FROM platform_settings WHERE key = 'vault_address'").first() as any;
+    const vaultAddress = (vaultSetting?.value || c.env.VAULT_ADDRESS || '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d').trim();
+
+    if (isCryptoDirect) {
+      if (!cleanProvidedTx || !/^0x[0-9a-f]{64}$/i.test(cleanProvidedTx) || /^0x0{64}$/i.test(cleanProvidedTx)) {
+        return c.json({
+          success: false,
+          message: 'Valid 66-character BEP-20 transaction hash is required for direct crypto plan activation.'
+        }, 400);
+      }
+
       const existingClaim = await c.env.DB.prepare(
         'SELECT tx_hash, claimed_by_user FROM claimed_tx_hashes WHERE LOWER(tx_hash) = ? LIMIT 1'
       ).bind(cleanProvidedTx).first() as any;
@@ -1798,15 +1909,29 @@ app.post('/api/plans/subscribe', async (c) => {
           message: `This 66-character transaction reference has ALREADY been claimed on the platform (by ${owner}). Each blockchain transaction can only activate 1 plan once.`
         }, 409);
       }
+
+      const rpcUrl = c.env.BSC_RPC_URL || 'https://bsc-dataseed1.binance.org/';
+      const verification = await verifyBscTransaction(cleanProvidedTx, chargedAmount, vaultAddress, rpcUrl);
+      if (!verification.verified) {
+        return c.json({
+          success: false,
+          message: verification.statusText || 'On-chain BSC verification failed for plan payment.',
+          error: verification.error
+        }, 400);
+      }
     }
+
+    const contractId = `contract_${Date.now().toString().slice(-8)}`;
+    const dailyYield = Number((planCost * (dailyRatePercent / 100)).toFixed(4));
+    const txId = `PLAN-${Date.now().toString().slice(-6)}`;
 
     // Ensure wallet exists for user
     await c.env.DB.prepare(
       `INSERT OR IGNORE INTO wallets (user_id, deposit_balance, withdrawable_balance, referral_balance, active_mining_power)
        VALUES (?, 0, 0, 0, 0)`
-    ).bind(userId).run();
+    ).bind(effectiveUserId).run();
 
-    const planTxHash = cleanProvidedTx || ('0x' + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(''));
+    const planTxHash = isCryptoDirect ? cleanProvidedTx! : `int_${Date.now().toString(16)}`;
 
     const walletUpdateStatement = isCryptoDirect
       ? c.env.DB.prepare(
@@ -1814,20 +1939,25 @@ app.post('/api/plans/subscribe', async (c) => {
            SET active_mining_power = ?, 
                updated_at = CURRENT_TIMESTAMP 
            WHERE UPPER(user_id) = UPPER(?)`
-        ).bind(planCost, userId)
+        ).bind(planCost, effectiveUserId)
       : c.env.DB.prepare(
           `UPDATE wallets 
            SET deposit_balance = MAX(0, deposit_balance - ?), 
                active_mining_power = ?, 
                updated_at = CURRENT_TIMESTAMP 
            WHERE UPPER(user_id) = UPPER(?) AND deposit_balance >= ?`
-        ).bind(chargedAmount, planCost, userId, chargedAmount);
+        ).bind(chargedAmount, planCost, effectiveUserId, chargedAmount);
 
     const batchStatements: any[] = [
-      // Permanent immutable anti-replay record
-      c.env.DB.prepare(
-        'INSERT OR IGNORE INTO claimed_tx_hashes (tx_hash, claimed_by_user, amount, purpose) VALUES (?, ?, ?, ?)'
-      ).bind(planTxHash, userId, planCost, isUpgrade ? `Tier Upgrade to ${planName}` : `Plan Staked (${planName})`),
+      // Deduct charged amount and set active mining power to the new plan tier
+      walletUpdateStatement,
+
+      // Permanent immutable anti-replay record for on-chain crypto payments
+      ...(isCryptoDirect ? [
+        c.env.DB.prepare(
+          'INSERT INTO claimed_tx_hashes (tx_hash, claimed_by_user, amount, purpose) VALUES (?, ?, ?, ?)'
+        ).bind(planTxHash, effectiveUserId, planCost, isUpgrade ? `Tier Upgrade to ${planName}` : `Plan Staked (${planName})`)
+      ] : []),
 
       // If upgrading, mark previous active contract as upgraded
       ...(existingActiveContract ? [
@@ -1836,9 +1966,6 @@ app.post('/api/plans/subscribe', async (c) => {
         ).bind(existingActiveContract.id)
       ] : []),
 
-      // Deduct charged amount and set active mining power to the new plan tier
-      walletUpdateStatement,
-
       // Create new active mining contract (ensures strictly 1 active contract)
       c.env.DB.prepare(
         `INSERT INTO mining_contracts 
@@ -1846,11 +1973,11 @@ app.post('/api/plans/subscribe', async (c) => {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+${durationDays} days'), 'active')`
       ).bind(
         contractId,
-        userId,
-        planId || 'custom_plan',
-        planName || 'Neon Mining Node',
+        effectiveUserId,
+        planId,
+        planName,
         planCost,
-        Number(dailyRatePercent),
+        dailyRatePercent,
         durationDays,
         compoundingEnabled ? 1 : 0,
         dailyYield
@@ -1860,14 +1987,14 @@ app.post('/api/plans/subscribe', async (c) => {
       c.env.DB.prepare(
         `INSERT INTO transactions (id, user_id, type, amount, status, tx_hash) 
          VALUES (?, ?, ?, ?, 'Settled', ?)`
-      ).bind(txId, userId, isUpgrade ? `Tier Upgrade to ${planName}` : `Plan Staked (${planName})`, -chargedAmount, planTxHash),
+      ).bind(txId, effectiveUserId, isUpgrade ? `Tier Upgrade to ${planName}` : `Plan Staked (${planName})`, -chargedAmount, planTxHash),
 
-      // If purchased via direct crypto/BEP-20, record in deposit_orders so it appears in Admin Deposits and Total Inflow
+      // If purchased via verified direct crypto/BEP-20, record in deposit_orders so it appears in Admin Deposits and Total Inflow
       ...(isCryptoDirect ? [
         c.env.DB.prepare(
           `INSERT OR IGNORE INTO deposit_orders (order_id, user_id, amount, token, network, vault_address, tx_hash, status, created_at, confirmed_at)
-           VALUES (?, ?, ?, 'USDT', 'BEP-20', '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d', ?, 'confirmed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-        ).bind(`DEP-BSC-${contractId.slice(-8)}`, userId, chargedAmount, planTxHash)
+           VALUES (?, ?, ?, 'USDT', 'BEP-20', ?, ?, 'confirmed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+        ).bind(`DEP-BSC-${contractId.slice(-8)}`, effectiveUserId, chargedAmount, vaultAddress, planTxHash)
       ] : [])
     ];
 
@@ -1875,7 +2002,7 @@ app.post('/api/plans/subscribe', async (c) => {
     // Credited to BOTH referral_balance (Referral Income) AND withdrawable_balance (Withdrawable)
     const subscriberUser = await c.env.DB.prepare(
       'SELECT upline_code FROM users WHERE id = ?'
-    ).bind(userId).first() as any;
+    ).bind(effectiveUserId).first() as any;
 
     const creditedUplines: { id: string; commission: number }[] = [];
     if (subscriberUser && subscriberUser.upline_code) {
@@ -1930,7 +2057,7 @@ app.post('/api/plans/subscribe', async (c) => {
             ).bind(
               `REF-${Date.now().toString().slice(-6)}-L${tier.level}`,
               uplineUser.id,
-              `Referral Commission ${tier.label} from ${userId} (${planName})`,
+              `Referral Commission ${tier.label} from ${effectiveUserId} (${planName})`,
               commission,
               refTxHash
             )
@@ -1942,14 +2069,17 @@ app.post('/api/plans/subscribe', async (c) => {
       }
     }
 
-    await c.env.DB.batch(batchStatements);
+    const batchRes = await c.env.DB.batch(batchStatements);
+    if (!batchRes || !batchRes[0] || (batchRes[0].meta && batchRes[0].meta.changes === 0)) {
+      return c.json({ success: false, message: 'Insufficient balance or concurrent plan subscription conflict.' }, 400);
+    }
 
     // Distribute 10-Tier ORC on referral commission earnings to qualifying uplines
     for (const cred of creditedUplines) {
       await distributeOrcCommission(c.env.DB, cred.id, cred.commission, 'Referral Commission Earning');
     }
 
-    const updatedWallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE user_id = ?').bind(userId).first();
+    const updatedWallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE user_id = ?').bind(effectiveUserId).first();
 
     return c.json({
       success: true,
@@ -2170,8 +2300,10 @@ app.post('/api/wallet/claim-yield-to-wallet', async (c) => {
       }, 429);
     }
 
-    // 3. Strict Yield Capping: Can NEVER exceed active contract's single 24H daily yield rate
-    const maxDailyAllowed = Number(contract.daily_yield_usdt || 0.20);
+    // 3. Strict Yield Capping: Can NEVER exceed active contract's authoritative tier 24H daily yield rate
+    const tierInfo = calculateTierForPower(Number(contract.amount) || 0);
+    const authoritativeMaxDaily = Number(((Number(contract.amount) || 0) * (tierInfo.rate / 100)).toFixed(4));
+    const maxDailyAllowed = Math.min(Number(contract.daily_yield_usdt || 0.20), authoritativeMaxDaily || 0.20);
     const numYield = Math.min(Number(yieldAmount || maxDailyAllowed), maxDailyAllowed);
 
     if (numYield <= 0) {
@@ -2429,7 +2561,7 @@ app.post('/api/wallet/p2p-transfer', async (c) => {
     }
 
     // Verify fund PIN if sender has configured one
-    if (fundPin && sender.fund_pin && sender.fund_pin !== fundPin) {
+    if (sender.fund_pin_set === 1 && sender.fund_pin && sender.fund_pin !== String(fundPin || '')) {
       return c.json({ success: false, message: 'Incorrect 6-digit Fund Security PIN.' }, 403);
     }
 
@@ -2584,7 +2716,7 @@ app.post('/api/wallet/withdraw-request', async (c) => {
       return c.json({ success: false, message: 'Withdrawal request already in progress. Please wait a moment.' }, 429);
     }
 
-    if (fundPin && user.fund_pin && user.fund_pin !== fundPin) {
+    if (user.fund_pin_set === 1 && user.fund_pin && user.fund_pin !== String(fundPin || '')) {
       return c.json({ success: false, message: 'Incorrect 6-digit Fund PIN' }, 403);
     }
     // 1. Pending Audit Lock: Prevent submitting duplicate requests if one is already pending
@@ -2891,9 +3023,12 @@ app.post('/api/admin/users/delete', async (c) => {
   }
 });
 
-// Admin Purge ALL Users Completely (Full Platform Reset)
+// Admin Purge ALL Users Completely (Full Platform Reset - Superadmin Only)
 app.post('/api/admin/users/purge-all', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can perform a full database purge.' }, 403);
+    }
     await c.env.DB.batch([
       c.env.DB.prepare('DELETE FROM wallets'),
       c.env.DB.prepare('DELETE FROM mining_contracts'),
@@ -2975,6 +3110,9 @@ app.post('/api/admin/login', async (c) => {
       }
       if (!matchedAdmin) {
         matchedAdmin = { id: 'admin_super', email: 'neon83301@gmail.com', name: 'Master Super Admin', role: 'superadmin' };
+        await c.env.DB.prepare(
+          `INSERT OR IGNORE INTO admins (id, name, email, password_hash, role) VALUES (?, ?, ?, ?, ?)`
+        ).bind(matchedAdmin.id, matchedAdmin.name, matchedAdmin.email, password, 'superadmin').run();
       }
     } else {
       matchedAdmin = await c.env.DB.prepare(
@@ -3087,6 +3225,9 @@ app.get('/api/admin/subadmins', async (c) => {
 
 app.post('/api/admin/subadmins/create', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can manage staff accounts.' }, 403);
+    }
     const body = await c.req.json();
     const email = (body.email || '').trim().toLowerCase();
     const password = (body.password || '').trim();
@@ -3135,6 +3276,9 @@ app.post('/api/admin/subadmins/create', async (c) => {
 
 app.post('/api/admin/subadmins/delete', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can revoke staff access.' }, 403);
+    }
     const { id, email } = await c.req.json();
     if (!id && !email) {
       return c.json({ success: false, message: 'Sub-admin id or email required' }, 400);
@@ -3244,7 +3388,7 @@ app.post('/api/admin/withdrawals/action', async (c) => {
   }
 });
 
-// Admin Deposits List (Strictly External Direct BEP-20 Deposits, excluding internal P2P transfers)
+// Admin Deposits List (Strictly Confirmed External Direct BEP-20 Deposits, excluding pending/P2P transfers)
 app.get('/api/admin/deposits', async (c) => {
   try {
     const { results } = await c.env.DB.prepare(`
@@ -3253,7 +3397,8 @@ app.get('/api/admin/deposits', async (c) => {
         u.name as user_name, u.mobile as user_mobile, 0 as is_plan, '' as plan_name
       FROM deposit_orders d
       LEFT JOIN users u ON d.user_id = u.id
-      WHERE (d.network != 'P2P Transfer' AND d.network NOT LIKE '%P2P%' AND d.token != 'P2P')
+      WHERE d.status = 'confirmed'
+        AND (d.network != 'P2P Transfer' AND d.network NOT LIKE '%P2P%' AND d.token != 'P2P')
       ORDER BY d.created_at DESC LIMIT 150
     `).all();
     return c.json({ success: true, deposits: results });
@@ -3385,7 +3530,7 @@ app.get('/api/admin/settings', async (c) => {
 app.on(['PUT', 'POST'], '/api/admin/settings', async (c) => {
   try {
     const body = await c.req.json();
-    const adminRole = c.req.header('X-Admin-Role') || c.req.query('role') || body.adminRole || body.role;
+    const adminRole = c.get('adminRole') || c.req.header('X-Admin-Role') || c.req.query('role') || body.adminRole || body.role;
     if (adminRole === 'subadmin') {
       return c.json({
         success: false,

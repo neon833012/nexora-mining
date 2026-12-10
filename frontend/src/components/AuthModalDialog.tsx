@@ -226,20 +226,6 @@ export const AuthModalDialog: React.FC<Props> = ({
             setIsLoading(false);
             return;
           }
-          // Secondary live check: verify if this user is marked suspended in D1 database
-          try {
-            const checkUser = await nexoraApi.getAdminUsers(identifier);
-            const matched = checkUser?.users?.find((u: any) => 
-              (u.email && u.email.toLowerCase() === identifier.toLowerCase()) || 
-              (u.id && u.id.toUpperCase() === identifier.toUpperCase()) ||
-              (u.mobile && u.mobile.replace(/\s+/g, '') === identifier.replace(/\s+/g, ''))
-            );
-            if (matched && matched.status === 'suspended') {
-              setApiError('Your account has been suspended due to irregular mining activity and security policy violations. Please contact support@neon-mining.io for assistance.');
-              setIsLoading(false);
-              return;
-            }
-          } catch {}
 
           setApiError(cleanAuthError(res?.message || 'Invalid credentials. Please verify your Email/Username and Password.'));
         }
