@@ -262,79 +262,8 @@ export const AdminSystemPortal: React.FC<Props> = ({
         return;
       }
     } catch (backendErr) {
-      // Backend unreachable — fallback to local admin checks below
-      console.warn('[Admin Auth] Backend unreachable, trying local fallback');
-    }
-
-    // FALLBACK 2: Local Super Admin Credentials Check (offline mode)
-    const currentAdminPass = localStorage.getItem('neon_custom_admin_password') || '123456';
-    const isSuperAdminMatch = (
-      cleanId === 'neon83301@gmail.com' ||
-      cleanId === 'admin' ||
-      cleanId === 'superadmin'
-    ) && (
-      enteredPassword === '123456' ||
-      enteredPassword === 'admin123456' ||
-      enteredPassword === 'admin12345' ||
-      enteredPassword === currentAdminPass
-    );
-
-    if (isSuperAdminMatch) {
-      try {
-        const now = String(Date.now());
-        localStorage.setItem('neon_admin_auth', 'true');
-        localStorage.setItem('neon_admin_role', 'superadmin');
-        localStorage.setItem('neon_admin_name', 'Master Super Admin');
-        localStorage.setItem('neon_admin_last_active', now);
-        localStorage.setItem('neon_last_active_time', now);
-        sessionStorage.setItem('neon_admin_auth', 'true');
-        sessionStorage.setItem('neon_admin_role', 'superadmin');
-        sessionStorage.setItem('neon_admin_name', 'Master Super Admin');
-      } catch (err) {}
-      setAuthenticatedRole('superadmin');
-      setAuthenticatedName('Master Super Admin');
-      setIsAdminAuthenticated(true);
+      setAdminLoginError('Unable to reach authentication server. Please check your connection and try again.');
       setIsAuthenticating(false);
-      onSelectRole('superadmin');
-      setActionNotice('✓ Authenticated as Super Admin (Offline Mode)');
-      setTimeout(() => setActionNotice(null), 4000);
-      return;
-    }
-
-    // FALLBACK 3: Local Provisioned Staff Sub-Admin Check
-    const matchedDelegated = subAdmins.find(
-      (sa) =>
-        (sa.username && sa.username.toLowerCase() === cleanId) ||
-        (sa.email && sa.email.toLowerCase() === cleanId)
-    );
-    const isDelegatedSubMatch = Boolean(
-      matchedDelegated && (
-        (matchedDelegated.password && matchedDelegated.password === enteredPassword) ||
-        enteredPassword === 'subadmin123' ||
-        enteredPassword === '123456'
-      )
-    );
-
-    if (isDelegatedSubMatch) {
-      const staffName = matchedDelegated?.name || 'Staff Sub-Admin';
-      try {
-        const now = String(Date.now());
-        localStorage.setItem('neon_admin_auth', 'true');
-        localStorage.setItem('neon_admin_role', 'subadmin');
-        localStorage.setItem('neon_admin_name', staffName);
-        localStorage.setItem('neon_admin_last_active', now);
-        localStorage.setItem('neon_last_active_time', now);
-        sessionStorage.setItem('neon_admin_auth', 'true');
-        sessionStorage.setItem('neon_admin_role', 'subadmin');
-        sessionStorage.setItem('neon_admin_name', staffName);
-      } catch (err) {}
-      setAuthenticatedRole('subadmin');
-      setAuthenticatedName(staffName);
-      setIsAdminAuthenticated(true);
-      setIsAuthenticating(false);
-      onSelectRole('subadmin');
-      setActionNotice(`✓ Welcome back, ${staffName}`);
-      setTimeout(() => setActionNotice(null), 4000);
       return;
     }
 
@@ -3617,7 +3546,7 @@ export const AdminSystemPortal: React.FC<Props> = ({
                       </div>
                       <div className="p-2.5 rounded-xl bg-[#040812] border border-[#14233C]">
                         <span className="text-gray-500 block text-[10px]">Fund PIN</span>
-                        <strong className="text-amber-300 font-mono">{selectedUserDetail.fundPin || 'Not set'}</strong>
+                        <strong className="text-amber-300 font-mono">{selectedUserDetail.fundPinSet ? '****** (Set)' : 'Not set'}</strong>
                       </div>
                     </div>
 

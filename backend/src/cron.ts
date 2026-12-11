@@ -15,6 +15,7 @@ export interface Env {
   CLOUDFLARE_EMAIL?: string;
   CLOUDFLARE_API_KEY?: string;
   D1_DATABASE_ID?: string;
+  ADMIN_MASTER_PASSWORD?: string;
 }
 
 export interface CronYieldResult {

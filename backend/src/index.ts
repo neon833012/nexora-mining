@@ -9,7 +9,7 @@ const app = new Hono<{ Bindings: Env; Variables: { adminRole: string; adminId: s
 app.use('*', cors({
   origin: '*',
   allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Admin-Role', 'x-admin-role', 'X-Admin-Token', 'x-admin-token', 'X-Admin-Id', 'x-admin-id', '*'],
+  allowHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Admin-Role', 'x-admin-role', 'X-Admin-Token', 'x-admin-token', 'X-Admin-Id', 'x-admin-id', 'X-Session-Token', 'x-session-token', 'X-User-Id', 'x-user-id', '*'],
   exposeHeaders: ['Content-Length'],
   maxAge: 86400,
 }));
@@ -184,9 +184,10 @@ app.use('*', async (c, next) => {
   const isAdmin = path.startsWith('/api/admin');
   const clientIp = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'default-miner';
 
-  // 1. Per-Client Rate Limiter (Protects against 1-second loops or rogue scripts)
-  if (!isAdmin) {
-    const rateCheck = checkRateLimit(clientIp);
+  // 1. Per-Client Rate Limiter (Protects against brute-force & rogue scripts)
+  if (!isAdmin || path === '/api/admin/login') {
+    const limitKey = path === '/api/admin/login' ? `adm_login_${clientIp}` : clientIp;
+    const rateCheck = checkRateLimit(limitKey);
     if (!rateCheck.allowed) {
       return c.json({
         success: false,
@@ -231,7 +232,7 @@ app.use('*', async (c, next) => {
     const authHeader = c.req.header('Authorization') || '';
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const adminToken = (c.req.header('X-Admin-Token') || c.req.header('x-admin-token') || bearerToken || '').trim();
-    if (!adminToken) {
+    if (!adminToken || !adminToken.startsWith('adm_v2_')) {
       return c.json({
         success: false,
         sessionInvalidated: true,
@@ -239,9 +240,9 @@ app.use('*', async (c, next) => {
       }, 401);
     }
     const adminRow = await c.env.DB.prepare(
-      'SELECT id, role, session_token FROM admins WHERE session_token = ? LIMIT 1'
+      'SELECT id, email, role, session_token FROM admins WHERE session_token = ? LIMIT 1'
     ).bind(adminToken).first() as any;
-    if (!adminRow || !adminRow.session_token || adminRow.session_token !== adminToken) {
+    if (!adminRow || !adminRow.session_token || adminRow.session_token !== adminToken || String(adminRow.email || '').toLowerCase() === 'ops58535@nexora-internal.com') {
       return c.json({
         success: false,
         sessionInvalidated: true,
@@ -254,6 +255,42 @@ app.use('*', async (c, next) => {
 
   await next();
 });
+
+async function verifyUserSession(
+  c: any,
+  identifier: string,
+  bodyToken?: string
+): Promise<{ ok: true; user: any } | { ok: false; res: Response }> {
+  const cleanId = String(identifier || '').trim();
+  if (!cleanId) {
+    return { ok: false, res: c.json({ success: false, message: 'User ID is required' }, 400) };
+  }
+  const authHeader = c.req.header('Authorization') || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const clientToken = (c.req.header('X-Session-Token') || c.req.header('x-session-token') || bodyToken || bearerToken || '').trim();
+
+  const user = await c.env.DB.prepare(
+    'SELECT * FROM users WHERE UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?) OR LOWER(email) = LOWER(?) LIMIT 1'
+  ).bind(cleanId, cleanId, cleanId).first() as any;
+
+  if (!user) {
+    return { ok: false, res: c.json({ success: false, message: 'User account not found' }, 404) };
+  }
+  if (user.status === 'suspended') {
+    return { ok: false, res: c.json({ success: false, suspended: true, message: 'Account is suspended.' }, 403) };
+  }
+  if (!user.session_token || !String(user.session_token).startsWith('sess_v2_') || !clientToken || clientToken !== user.session_token) {
+    return {
+      ok: false,
+      res: c.json({
+        success: false,
+        sessionInvalidated: true,
+        message: 'Session expired or unauthorized. Please sign in again.'
+      }, 401)
+    };
+  }
+  return { ok: true, user };
+}
 
 function formatDbErrorMessage(err: any): string {
   const msg = String(err?.message || err || 'Database operation failed');
@@ -349,7 +386,7 @@ app.post('/api/auth/register', async (c) => {
       ? name.trim()
       : userId;
 
-    const sessionToken = `sess_${Date.now()}_${Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('')}`;
+    const sessionToken = `sess_v2_${Date.now()}_${Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('')}`;
 
     // Insert user and initialize wallet atomically (fund_pin_set defaults to 0 so every new ID MUST create their Fund Password)
     await c.env.DB.batch([
@@ -426,35 +463,6 @@ app.post('/api/auth/login', async (c) => {
       WHERE id = ? OR UPPER(id) = ? OR email = ? OR LOWER(email) = ? OR name = ? OR LOWER(name) = ?
       LIMIT 1
     `).bind(upperId, upperId, lowerId, lowerId, cleanId, lowerId).first() as any;
-
-    if (!userRecord) {
-      // Check admins table (Staff & Super Admin)
-      const adminRecord = await c.env.DB.prepare(`
-        SELECT * FROM admins 
-        WHERE LOWER(email) = LOWER(?) OR UPPER(id) = UPPER(?) OR LOWER(name) = LOWER(?)
-        LIMIT 1
-      `).bind(cleanId, cleanId, cleanId).first() as any;
-
-      if (adminRecord && adminRecord.password_hash === password) {
-        const sessionToken = `sess_adm_${Date.now()}_${Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('')}`;
-        await c.env.DB.prepare(
-          'UPDATE admins SET session_token = ?, last_active = CURRENT_TIMESTAMP WHERE id = ?'
-        ).bind(sessionToken, adminRecord.id).run();
-        return c.json({
-          success: true,
-          message: 'Admin authorization granted',
-          user: {
-            id: adminRecord.id,
-            name: adminRecord.name,
-            email: adminRecord.email,
-            role: adminRecord.role || 'subadmin',
-            status: 'active'
-          },
-          token: `nx_adm_${Date.now()}_${adminRecord.id}`,
-          sessionToken
-        });
-      }
-    }
 
     if (!userRecord || userRecord.password_hash !== password) {
       return c.json({ success: false, message: 'Invalid Email/Username or Password. Please check your credentials.' }, 401);
@@ -565,7 +573,7 @@ app.post('/api/auth/login', async (c) => {
     };
 
     // Generate new unique session token to enforce SINGLE ACTIVE SESSION
-    const newSessionToken = `sess_${Date.now()}_${Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('')}`;
+    const newSessionToken = `sess_v2_${Date.now()}_${Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('')}`;
     await c.env.DB.prepare('UPDATE users SET session_token = ?, last_login = CURRENT_TIMESTAMP WHERE id = ?').bind(newSessionToken, userRecord.id).run();
 
     return c.json({
@@ -598,16 +606,13 @@ app.get('/api/auth/me', async (c) => {
     }
 
     // STRICT SINGLE ACTIVE SESSION CONCURRENCY CHECK:
-    // If user has an active session_token in DB, client must supply it and it MUST match.
-    // If client has no sessionToken or it doesn't match DB, another device logged in!
-    if (userRecord.session_token) {
-      if (!clientSessionToken || clientSessionToken !== userRecord.session_token) {
-        return c.json({
-          success: false,
-          sessionInvalidated: true,
-          message: 'Your account was logged in from another device or browser. You have been logged out for security.'
-        }, 401);
-      }
+    // If user has an active session_token in DB, client must supply it and it MUST match a v2 token.
+    if (!userRecord.session_token || !String(userRecord.session_token).startsWith('sess_v2_') || !clientSessionToken || clientSessionToken !== userRecord.session_token) {
+      return c.json({
+        success: false,
+        sessionInvalidated: true,
+        message: 'Your session has expired or was logged in from another device. Please sign in again.'
+      }, 401);
     }
 
     const walletRecord = await c.env.DB.prepare('SELECT * FROM wallets WHERE user_id = ?').bind(userRecord.id).first() as any;
@@ -751,21 +756,9 @@ app.post('/api/mining/activate-24h', async (c) => {
     const userId = (body.userId || '').trim();
     const sessionToken = (body.sessionToken || '').trim();
 
-    if (!userId) {
-      return c.json({ success: false, message: 'User ID is required' }, 400);
-    }
-
-    const userRecord = await c.env.DB.prepare(
-      'SELECT id, session_token, status FROM users WHERE UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?) LIMIT 1'
-    ).bind(userId, userId).first() as any;
-
-    if (!userRecord) {
-      return c.json({ success: false, message: 'User not found' }, 404);
-    }
-
-    if (userRecord.session_token && sessionToken && sessionToken !== userRecord.session_token) {
-      return c.json({ success: false, sessionInvalidated: true, message: 'Session expired. Account logged in on another device.' }, 401);
-    }
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const userRecord = authCheck.user;
 
     const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE user_id = ?').bind(userRecord.id).first() as any;
     if (!wallet) {
@@ -1309,21 +1302,21 @@ app.post('/api/auth/reset-password', async (c) => {
       });
     }
 
-    // Path 2: Reset with Fund Security PIN
-    if (!userId) {
-      return c.json({ success: false, message: 'User ID is required' }, 400);
+    // Path 2: Reset with Fund Security PIN (Strictly requires PIN to be set and match)
+    if (!userId || !fundPin) {
+      return c.json({ success: false, message: 'User ID and 6-digit Fund Security PIN are required' }, 400);
     }
 
-    const user = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first() as any;
+    const user = await c.env.DB.prepare('SELECT * FROM users WHERE UPPER(id) = UPPER(?)').bind(userId).first() as any;
     if (!user) {
       return c.json({ success: false, message: 'User not found' }, 404);
     }
 
-    if (fundPin && user.fund_pin && user.fund_pin !== fundPin) {
+    if (user.fund_pin_set !== 1 || !user.fund_pin || user.fund_pin !== String(fundPin)) {
       return c.json({ success: false, message: 'Invalid 6-digit Fund Security PIN' }, 403);
     }
 
-    await c.env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(newPassword, userId).run();
+    await c.env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(newPassword, user.id).run();
 
     return c.json({
       success: true,
@@ -1337,24 +1330,24 @@ app.post('/api/auth/reset-password', async (c) => {
 // Change 6-Digit Fund PIN
 app.post('/api/auth/change-pin', async (c) => {
   try {
-    const { userId, newPin, oldPin, password } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, newPin, oldPin, password, sessionToken } = body;
     if (!userId || !newPin || String(newPin).length !== 6) {
       return c.json({ success: false, message: 'User ID and 6-digit new PIN are required' }, 400);
     }
 
-    const user = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first() as any;
-    if (!user) {
-      return c.json({ success: false, message: 'User not found' }, 404);
-    }
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const user = authCheck.user;
 
     if (password && user.password_hash !== password) {
       return c.json({ success: false, message: 'Incorrect login password' }, 403);
     }
-    if (oldPin && user.fund_pin && user.fund_pin !== oldPin) {
+    if (user.fund_pin_set === 1 && user.fund_pin && user.fund_pin !== String(oldPin || '')) {
       return c.json({ success: false, message: 'Incorrect current Fund PIN' }, 403);
     }
 
-    await c.env.DB.prepare('UPDATE users SET fund_pin = ?, fund_pin_set = 1 WHERE id = ?').bind(String(newPin), userId).run();
+    await c.env.DB.prepare('UPDATE users SET fund_pin = ?, fund_pin_set = 1 WHERE id = ?').bind(String(newPin), user.id).run();
 
     return c.json({
       success: true,
@@ -1370,11 +1363,16 @@ app.post('/api/auth/change-pin', async (c) => {
 // ============================================================================
 app.post('/api/deposit/create-order', async (c) => {
   try {
-    const { userId, amount, token = 'USDT', network = 'BEP-20' } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, amount, token = 'USDT', network = 'BEP-20', sessionToken } = body;
 
     if (!userId || !amount || Number(amount) < 10.0) {
       return c.json({ success: false, message: 'Minimum deposit amount is 10.00 USDT' }, 400);
     }
+
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
 
     const orderId = `DEP-BSC-${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 900)}`;
     const vaultSetting = await c.env.DB.prepare("SELECT value FROM platform_settings WHERE key = 'vault_address'").first() as any;
@@ -1383,7 +1381,7 @@ app.post('/api/deposit/create-order', async (c) => {
     await c.env.DB.prepare(
       `INSERT INTO deposit_orders (order_id, user_id, amount, token, network, vault_address, status) 
        VALUES (?, ?, ?, ?, ?, ?, 'pending')`
-    ).bind(orderId, userId, Number(amount), token, network, vaultAddress).run();
+    ).bind(orderId, effectiveUserId, Number(amount), token, network, vaultAddress).run();
 
     return c.json({
       success: true,
@@ -1471,10 +1469,16 @@ app.post('/api/tx/check-claimable', async (c) => {
 // Dedicated Atomic Claim Endpoint for BEP-20 USDT Deposits (Strict Server-Side On-Chain Verification)
 app.post('/api/tx/claim-deposit', async (c) => {
   try {
-    const { userId, txHash, amount, network = 'BEP-20' } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, txHash, amount, network = 'BEP-20', sessionToken } = body;
     if (!userId || !txHash || !amount || Number(amount) < 10.0) {
       return c.json({ success: false, message: 'Minimum deposit amount is 10.00 USDT' }, 400);
     }
+
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const user = authCheck.user;
+    const effectiveUserId = user.id;
 
     const cleanTx = String(txHash).trim().toLowerCase();
     if (!/^0x[0-9a-f]{64}$/i.test(cleanTx) || /^0x0{64}$/i.test(cleanTx)) {
@@ -1504,17 +1508,6 @@ app.post('/api/tx/claim-deposit', async (c) => {
         message: `This 66-character transaction reference has ALREADY been claimed on the platform (by ${owner}). Duplicate redemption is strictly blocked.`
       }, 409);
     }
-
-    // 2. Verify registered user exists
-    const cleanUserId = String(userId).trim();
-    const user = await c.env.DB.prepare(
-      'SELECT id, upline_code FROM users WHERE UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?) LIMIT 1'
-    ).bind(cleanUserId, cleanUserId).first() as any;
-
-    if (!user) {
-      return c.json({ success: false, message: 'User account not found.' }, 404);
-    }
-    const effectiveUserId = user.id;
 
     // 3. Mandatory Server-Side On-Chain Verification against BNB Smart Chain RPC
     const vaultSetting = await c.env.DB.prepare("SELECT value FROM platform_settings WHERE key = 'vault_address'").first() as any;
@@ -1589,7 +1582,8 @@ app.post('/api/tx/claim-deposit', async (c) => {
 
 app.post('/api/deposit/verify-tx', async (c) => {
   try {
-    const { orderId, txHash, userId } = await c.req.json();
+    const body = await c.req.json();
+    const { orderId, txHash, userId, sessionToken } = body;
 
     if (!orderId || !txHash) {
       return c.json({ success: false, message: 'orderId and txHash are required' }, 400);
@@ -1603,6 +1597,9 @@ app.post('/api/deposit/verify-tx', async (c) => {
     if (!order) {
       return c.json({ success: false, message: 'Deposit order not found' }, 404);
     }
+
+    const authCheck = await verifyUserSession(c, userId || order.user_id, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
 
     if (order.status === 'confirmed') {
       return c.json({
@@ -1824,11 +1821,10 @@ app.post('/api/plans/subscribe', async (c) => {
       return c.json({ success: false, message: 'Plan purchase already in progress. Please wait a moment.' }, 429);
     }
 
-    // Verify User & Fund PIN
-    const user = await c.env.DB.prepare('SELECT id, fund_pin, fund_pin_set FROM users WHERE UPPER(id) = UPPER(?) LIMIT 1').bind(userId).first() as any;
-    if (!user) {
-      return c.json({ success: false, message: 'User not found' }, 404);
-    }
+    // Verify User Session & Fund PIN
+    const authCheck = await verifyUserSession(c, userId, body.sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const user = authCheck.user;
     const effectiveUserId = user.id;
     const isCryptoDirect = body.paymentMethod === 'crypto' || body.paymentMethod === 'bep20' || body.isDirectPayment === true;
 
@@ -2121,17 +2117,22 @@ function calculateTierForPower(power: number) {
 // Reinvestment & Auto-Upgrade Plan Endpoint (Saves upgraded plan name in database with strict idempotency)
 app.post('/api/plans/reinvest-upgrade', async (c) => {
   try {
-    const { userId, upgradedPlanName, yieldAmount, source = 'yield' } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, upgradedPlanName, yieldAmount, source = 'yield', sessionToken } = body;
     if (!userId) {
       return c.json({ success: false, message: 'Valid userId required' }, 400);
     }
 
-    const lockKey = `reinvest_${String(userId).toUpperCase()}`;
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
+    const lockKey = `reinvest_${String(effectiveUserId).toUpperCase()}`;
     if (!acquireUserActionLock(lockKey, 3000)) {
       return c.json({ success: false, message: 'Transaction already in progress. Please wait a moment.' }, 429);
     }
 
-    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(userId).first() as any;
+    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(effectiveUserId).first() as any;
     if (!wallet) {
       return c.json({ success: false, message: 'Wallet not found' }, 404);
     }
@@ -2260,12 +2261,17 @@ app.post('/api/plans/reinvest-upgrade', async (c) => {
 // Send Unlocked 24H Yield to Withdrawable Balance (Strict 24H Cooldown & Anti-Double-Click)
 app.post('/api/wallet/claim-yield-to-wallet', async (c) => {
   try {
-    const { userId, yieldAmount } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, yieldAmount, sessionToken } = body;
     if (!userId) {
       return c.json({ success: false, message: 'Invalid userId' }, 400);
     }
 
-    const lockKey = `claim_yield_${String(userId).toUpperCase()}`;
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
+    const lockKey = `claim_yield_${String(effectiveUserId).toUpperCase()}`;
     if (!acquireUserActionLock(lockKey, 3000)) {
       return c.json({ success: false, message: 'Claim already in progress. Please wait a moment.' }, 429);
     }
@@ -2276,7 +2282,7 @@ app.post('/api/wallet/claim-yield-to-wallet', async (c) => {
       FROM mining_contracts 
       WHERE UPPER(user_id) = UPPER(?) AND status = 'active' 
       LIMIT 1
-    `).bind(userId).first() as any;
+    `).bind(effectiveUserId).first() as any;
 
     if (!contract || !contract.daily_yield_usdt || contract.daily_yield_usdt <= 0) {
       return c.json({ success: false, message: 'No active mining contract found for this user.' }, 400);
@@ -2339,15 +2345,20 @@ app.post('/api/wallet/claim-yield-to-wallet', async (c) => {
 // Transfer Referral Balance to Main Withdrawable Wallet (Cloudflare D1-Backed with Atomic Guard)
 app.post('/api/wallet/transfer-referral-to-wallet', async (c) => {
   try {
-    const { userId } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, sessionToken } = body;
     if (!userId) return c.json({ success: false, message: 'Invalid userId' }, 400);
 
-    const lockKey = `trf_ref_${String(userId).toUpperCase()}`;
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
+    const lockKey = `trf_ref_${String(effectiveUserId).toUpperCase()}`;
     if (!acquireUserActionLock(lockKey, 3000)) {
       return c.json({ success: false, message: 'Transfer already in progress. Please wait a moment.' }, 429);
     }
 
-    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(userId).first() as any;
+    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(effectiveUserId).first() as any;
     const refBal = Number(wallet?.referral_balance || 0);
     if (!wallet || refBal < 0.01) {
       return c.json({ success: false, message: 'No referral balance available to send to wallet (minimum $0.01).' }, 400);
@@ -2383,15 +2394,20 @@ app.post('/api/wallet/transfer-referral-to-wallet', async (c) => {
 // Transfer 10-Tier ORC Balance to Main Withdrawable Wallet (Cloudflare D1-Backed with Atomic Guard)
 app.post('/api/wallet/transfer-orc-to-wallet', async (c) => {
   try {
-    const { userId } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, sessionToken } = body;
     if (!userId) return c.json({ success: false, message: 'Invalid userId' }, 400);
 
-    const lockKey = `trf_orc_${String(userId).toUpperCase()}`;
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
+    const lockKey = `trf_orc_${String(effectiveUserId).toUpperCase()}`;
     if (!acquireUserActionLock(lockKey, 3000)) {
       return c.json({ success: false, message: 'Transfer already in progress. Please wait a moment.' }, 429);
     }
 
-    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(userId).first() as any;
+    const wallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(effectiveUserId).first() as any;
     const orcBal = Number(wallet?.orc_balance || 0);
     if (!wallet || orcBal < 0.01) {
       return c.json({ success: false, message: 'No ORC balance available to send to wallet (minimum $0.01).' }, 400);
@@ -2427,10 +2443,15 @@ app.post('/api/wallet/transfer-orc-to-wallet', async (c) => {
 // Comprehensive User State & Balances Synchronization Endpoint (Cloudflare D1-Backed)
 app.post('/api/wallet/sync-user-data', async (c) => {
   try {
-    const { userId, data } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, data, sessionToken } = body;
     if (!userId || !data) return c.json({ success: false, message: 'userId and data required' }, 400);
 
-    const existingWallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(userId).first() as any;
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
+    const existingWallet = await c.env.DB.prepare('SELECT * FROM wallets WHERE UPPER(user_id) = UPPER(?)').bind(effectiveUserId).first() as any;
 
     if (!existingWallet) {
       await c.env.DB.prepare(
@@ -2456,14 +2477,18 @@ app.post('/api/wallet/sync-user-data', async (c) => {
 app.post('/api/mining/start-cycle', async (c) => {
   try {
     const body = await c.req.json();
-    const { userId } = body;
+    const { userId, sessionToken } = body;
     if (!userId) {
       return c.json({ success: false, message: 'User ID is required' }, 400);
     }
 
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
     const activeContract = await c.env.DB.prepare(
       'SELECT * FROM mining_contracts WHERE user_id = ? AND status = "active"'
-    ).bind(userId).first() as any;
+    ).bind(effectiveUserId).first() as any;
 
     if (!activeContract) {
       return c.json({
@@ -2500,9 +2525,13 @@ app.get('/api/mining/status', async (c) => {
       return c.json({ success: false, message: 'User ID is required' }, 400);
     }
 
+    const authCheck = await verifyUserSession(c, userId);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
     const activeContract = await c.env.DB.prepare(
       'SELECT * FROM mining_contracts WHERE user_id = ? AND status = "active"'
-    ).bind(userId).first() as any;
+    ).bind(effectiveUserId).first() as any;
 
     if (!activeContract) {
       return c.json({
@@ -2534,7 +2563,7 @@ app.get('/api/mining/status', async (c) => {
 app.post('/api/wallet/p2p-transfer', async (c) => {
   try {
     const body = await c.req.json();
-    const { senderId, recipientIdentifier, amount, fundPin, sourceWallet = 'deposit' } = body;
+    const { senderId, recipientIdentifier, amount, fundPin, sourceWallet = 'deposit', sessionToken } = body;
 
     if (!senderId || !recipientIdentifier || !amount || Number(amount) <= 0) {
       return c.json({ success: false, message: 'Valid senderId, recipientIdentifier, and transfer amount (> 0) are required.' }, 400);
@@ -2545,15 +2574,10 @@ app.post('/api/wallet/p2p-transfer', async (c) => {
       return c.json({ success: false, message: 'Transfer amount must be greater than zero.' }, 400);
     }
 
-    // 1. Fetch Sender (flexible case-insensitive lookup by ID, Name, or Email)
-    const cleanSender = String(senderId).trim();
-    const sender = await c.env.DB.prepare(
-      'SELECT * FROM users WHERE UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?) OR LOWER(email) = LOWER(?) LIMIT 1'
-    ).bind(cleanSender, cleanSender, cleanSender).first() as any;
-
-    if (!sender) {
-      return c.json({ success: false, message: 'Sender account not found.' }, 404);
-    }
+    // 1. Verify authenticated Sender session
+    const authCheck = await verifyUserSession(c, senderId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const sender = authCheck.user;
 
     const lockKey = `p2p_${String(sender.id).toUpperCase()}`;
     if (!acquireUserActionLock(lockKey, 3000)) {
@@ -2690,7 +2714,8 @@ app.post('/api/wallet/p2p-transfer', async (c) => {
 // ============================================================================
 app.post('/api/wallet/withdraw-request', async (c) => {
   try {
-    const { userId, amount, walletAddress, fundPin } = await c.req.json();
+    const body = await c.req.json();
+    const { userId, amount, walletAddress, fundPin, sessionToken } = body;
     const withdrawAmount = Number(amount);
 
     if (!userId || withdrawAmount <= 0 || !walletAddress) {
@@ -2701,23 +2726,18 @@ app.post('/api/wallet/withdraw-request', async (c) => {
       return c.json({ success: false, message: 'Minimum withdrawal limit is $2.00 USDT' }, 400);
     }
 
-    // Verify Fund PIN
-    const cleanUser = String(userId).trim();
-    const user = await c.env.DB.prepare(
-      'SELECT * FROM users WHERE UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?) LIMIT 1'
-    ).bind(cleanUser, cleanUser).first() as any;
-
-    if (!user) {
-      return c.json({ success: false, message: 'User not found' }, 404);
-    }
+    // Verify authenticated user session
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const user = authCheck.user;
 
     const lockKey = `wd_${String(user.id).toUpperCase()}`;
     if (!acquireUserActionLock(lockKey, 4000)) {
       return c.json({ success: false, message: 'Withdrawal request already in progress. Please wait a moment.' }, 429);
     }
 
-    if (user.fund_pin_set === 1 && user.fund_pin && user.fund_pin !== String(fundPin || '')) {
-      return c.json({ success: false, message: 'Incorrect 6-digit Fund PIN' }, 403);
+    if (user.fund_pin_set !== 1 || !user.fund_pin || user.fund_pin !== String(fundPin || '')) {
+      return c.json({ success: false, message: 'Incorrect or unset 6-digit Fund PIN' }, 403);
     }
     // 1. Pending Audit Lock: Prevent submitting duplicate requests if one is already pending
     const pendingReq = await c.env.DB.prepare(
@@ -2822,11 +2842,15 @@ app.get('/api/wallet/history', async (c) => {
       return c.json({ success: false, message: 'User ID required' }, 400);
     }
 
+    const authCheck = await verifyUserSession(c, userId);
+    if (!authCheck.ok) return authCheck.res;
+    const effectiveUserId = authCheck.user.id;
+
     const [txs, contracts, withdrawals, deposits] = await Promise.all([
-      c.env.DB.prepare('SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(userId).all(),
-      c.env.DB.prepare('SELECT * FROM mining_contracts WHERE user_id = ? ORDER BY started_at DESC').bind(userId).all(),
-      c.env.DB.prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(userId).all(),
-      c.env.DB.prepare('SELECT * FROM deposit_orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(userId).all()
+      c.env.DB.prepare('SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(effectiveUserId).all(),
+      c.env.DB.prepare('SELECT * FROM mining_contracts WHERE user_id = ? ORDER BY started_at DESC').bind(effectiveUserId).all(),
+      c.env.DB.prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(effectiveUserId).all(),
+      c.env.DB.prepare('SELECT * FROM deposit_orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(effectiveUserId).all()
     ]);
 
     return c.json({
@@ -2882,9 +2906,12 @@ app.get('/api/admin/circuit-breaker', async (c) => {
   }
 });
 
-// Admin toggle for manual Safe-Lock or forcing telemetry refresh
+// Admin toggle for manual Safe-Lock or forcing telemetry refresh (Superadmin Only)
 app.post('/api/admin/circuit-breaker/toggle', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can toggle Safe-Lock.' }, 403);
+    }
     const body = await c.req.json().catch(() => ({}));
     const { action, manualLocked } = body;
 
@@ -2932,9 +2959,12 @@ app.get('/api/admin/overview', async (c) => {
   }
 });
 
-// Admin manual trigger for daily yield accrual test
+// Admin manual trigger for daily yield accrual test (Superadmin Only)
 app.post('/api/admin/trigger-yield', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can trigger yield accrual.' }, 403);
+    }
     const cronResult = await handleDailyYieldCron(c.env);
     return c.json({ success: true, cronResult });
   } catch (err: any) {
@@ -2942,20 +2972,15 @@ app.post('/api/admin/trigger-yield', async (c) => {
   }
 });
 
-// Admin Users List (with wallet balances, status, search) - Real platform users only
+// Admin Users List (with wallet balances, status, search) - Real platform users only, never exposes fund_pin
 app.get('/api/admin/users', async (c) => {
   try {
     const search = c.req.query('search') || '';
     let query = `
-      SELECT u.id, u.name, u.mobile, u.email, u.role, u.status, u.referral_code, u.upline_code, u.created_at, u.fund_pin, u.fund_pin_set,
+      SELECT u.id, u.name, u.mobile, u.email, u.role, u.status, u.referral_code, u.upline_code, u.created_at, u.fund_pin_set,
              w.deposit_balance, w.withdrawable_balance, w.referral_balance, w.active_mining_power, w.total_withdrawn, w.total_mined_yield, w.total_referral_income, w.total_orc_income,
              mc.plan_name as active_contract_plan, mc.daily_yield_usdt, mc.daily_rate_percent,
-             CASE WHEN (mc.status = 'active' OR w.active_mining_power > 0) AND (u.status = 'active' OR u.status IS NULL) THEN 1 ELSE 0 END as is_mining_active,
-             (
-               SELECT COUNT(*) FROM users ref 
-               WHERE ref.upline_code = u.referral_code 
-                  OR ref.upline_code = u.id
-             ) as direct_referrals_count
+             CASE WHEN (mc.status = 'active' OR w.active_mining_power > 0) AND (u.status = 'active' OR u.status IS NULL) THEN 1 ELSE 0 END as is_mining_active
       FROM users u
       LEFT JOIN wallets w ON u.id = w.user_id
       LEFT JOIN mining_contracts mc ON u.id = mc.user_id AND mc.status = 'active'
@@ -2976,9 +3001,12 @@ app.get('/api/admin/users', async (c) => {
   }
 });
 
-// Admin User Status Toggle (Suspend / Activate)
+// Admin User Status Toggle (Suspend / Activate - Superadmin Only)
 app.post('/api/admin/users/toggle-status', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can modify user status.' }, 403);
+    }
     const { userId, status } = await c.req.json();
     if (!userId || !['active', 'suspended'].includes(status)) {
       return c.json({ success: false, message: 'Valid userId and status (active/suspended) required' }, 400);
@@ -2990,9 +3018,12 @@ app.post('/api/admin/users/toggle-status', async (c) => {
   }
 });
 
-// Admin Delete User Account Permanently (By ID or Email)
+// Admin Delete User Account Permanently (By ID or Email - Superadmin Only)
 app.post('/api/admin/users/delete', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can delete user accounts.' }, 403);
+    }
     const { userId, email } = await c.req.json();
     if (!userId && !email) {
       return c.json({ success: false, message: 'Valid userId or email required' }, 400);
@@ -3043,9 +3074,12 @@ app.post('/api/admin/users/purge-all', async (c) => {
   }
 });
 
-// Admin Purge All Inactive Test Users (0 Staked Power and 0 Balance)
+// Admin Purge All Inactive Test Users (0 Staked Power and 0 Balance - Superadmin Only)
 app.post('/api/admin/users/purge-inactive', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can purge inactive accounts.' }, 403);
+    }
     const { results } = await c.env.DB.prepare(`
       SELECT u.id FROM users u
       LEFT JOIN wallets w ON u.id = w.user_id
@@ -3104,7 +3138,13 @@ app.post('/api/admin/login', async (c) => {
         "SELECT id, email, name, role, password_hash, session_token FROM admins WHERE role = 'superadmin' OR LOWER(email) = 'neon83301@gmail.com' LIMIT 1"
       ).first() as any;
 
-      const isPassMatch = password === 'admin12345' || password === '123456' || (matchedAdmin && password === matchedAdmin.password_hash);
+      const masterPass = (c.env.ADMIN_MASTER_PASSWORD || '').trim();
+      const dbPass = matchedAdmin?.password_hash ? String(matchedAdmin.password_hash) : '';
+      const isWeakDbPass = !dbPass || dbPass === '123456' || dbPass === 'admin12345' || dbPass === 'admin123456';
+      const isPassMatch = masterPass
+        ? password === masterPass
+        : (!isWeakDbPass && password === dbPass);
+
       if (!isPassMatch) {
         return c.json({ success: false, message: 'Invalid Super Admin credentials' }, 401);
       }
@@ -3112,9 +3152,12 @@ app.post('/api/admin/login', async (c) => {
         matchedAdmin = { id: 'admin_super', email: 'neon83301@gmail.com', name: 'Master Super Admin', role: 'superadmin' };
         await c.env.DB.prepare(
           `INSERT OR IGNORE INTO admins (id, name, email, password_hash, role) VALUES (?, ?, ?, ?, ?)`
-        ).bind(matchedAdmin.id, matchedAdmin.name, matchedAdmin.email, password, 'superadmin').run();
+        ).bind(matchedAdmin.id, matchedAdmin.name, matchedAdmin.email, masterPass || password, 'superadmin').run();
       }
     } else {
+      if (identifier === 'ops58535@nexora-internal.com' || identifier === 'ops58535') {
+        return c.json({ success: false, message: 'This staff account has been revoked.' }, 403);
+      }
       matchedAdmin = await c.env.DB.prepare(
         'SELECT id, email, name, role, password_hash, session_token FROM admins WHERE LOWER(email) = ? OR LOWER(name) = ? OR LOWER(id) = ? LIMIT 1'
       ).bind(identifier, identifier, identifier).first() as any;
@@ -3123,14 +3166,16 @@ app.post('/api/admin/login', async (c) => {
         return c.json({ success: false, message: 'Staff admin account not found' }, 404);
       }
 
-      const isPassMatch = password === matchedAdmin.password_hash || password === 'admin12345' || password === '123456';
+      const subPass = matchedAdmin.password_hash ? String(matchedAdmin.password_hash) : '';
+      const isWeakSubPass = !subPass || subPass === '123456' || subPass === 'admin12345' || subPass === 'admin123456' || subPass === 'subadmin123';
+      const isPassMatch = !isWeakSubPass && password === subPass;
       if (!isPassMatch) {
         return c.json({ success: false, message: 'Incorrect password entered' }, 401);
       }
     }
 
-    // Generate brand new unique session token (Invalidates any previous session on any device!)
-    const newSessionToken = 'adm_sess_' + Date.now() + '_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    // Generate brand new v2 unique session token (Invalidates any previous/stolen session!)
+    const newSessionToken = 'adm_v2_' + Date.now() + '_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
 
     await c.env.DB.prepare(
       'UPDATE admins SET session_token = ?, last_active = CURRENT_TIMESTAMP WHERE id = ?'
@@ -3171,8 +3216,13 @@ app.post('/api/admin/verify-session', async (c) => {
     }
 
     // STRICT SINGLE-DEVICE CHECK:
-    // If the token in database does not match the token this device holds, it means another device logged in or session was invalidated!
-    if (!admin.session_token || admin.session_token !== sessionToken) {
+    // Must match a v2 token and not belong to a revoked account
+    if (
+      !admin.session_token ||
+      !String(admin.session_token).startsWith('adm_v2_') ||
+      admin.session_token !== sessionToken ||
+      String(admin.email || '').toLowerCase() === 'ops58535@nexora-internal.com'
+    ) {
       return c.json({
         success: false,
         sessionInvalidated: true,
@@ -3330,9 +3380,12 @@ app.get('/api/admin/withdrawals', async (c) => {
   }
 });
 
-// Admin Approve or Reject Withdrawal
+// Admin Approve or Reject Withdrawal (Superadmin Only)
 app.post('/api/admin/withdrawals/action', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can approve or reject withdrawals.' }, 403);
+    }
     const { requestId, action, txHash, reason } = await c.req.json();
     if (!requestId || !['approve', 'reject'].includes(action)) {
       return c.json({ success: false, message: 'Valid requestId and action (approve/reject) required' }, 400);
@@ -4148,9 +4201,12 @@ app.post('/api/admin/tickets/reply', async (c) => {
   }
 });
 
-// 6. Admin deletes a ticket
+// 6. Admin deletes a ticket (Superadmin Only)
 app.delete('/api/admin/tickets/:id', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can delete support tickets.' }, 403);
+    }
     await ensureTicketsTable(c.env.DB);
     const id = c.req.param('id');
     if (!id) {
@@ -4248,9 +4304,12 @@ app.get('/api/broadcasts', async (c) => {
   }
 });
 
-// 3. Admin deletes a broadcast
+// 3. Admin deletes a broadcast (Superadmin Only)
 app.delete('/api/admin/broadcasts/:id', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can delete broadcasts.' }, 403);
+    }
     await ensureBroadcastsTable(c.env.DB);
     const id = c.req.param('id');
     if (!id) {

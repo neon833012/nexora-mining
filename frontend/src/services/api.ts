@@ -46,6 +46,17 @@ class NeonApiService {
     };
   }
 
+  private getUserHeaders(extraHeaders: Record<string, string> = {}): Record<string, string> {
+    let token = '';
+    try {
+      token = localStorage.getItem('neon_session_token') || '';
+    } catch {}
+    return {
+      ...extraHeaders,
+      ...(token ? { 'X-Session-Token': token } : {})
+    };
+  }
+
   async lookupMember(identifier: string): Promise<{ success: boolean; user?: { id: string; name: string }; message?: string }> {
     const clean = (identifier || '').trim();
     if (!clean) return { success: false, message: 'Identifier required' };
@@ -416,7 +427,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/auth/change-pin`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -451,7 +462,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/deposit/create-order`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -483,7 +494,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/deposit/verify-tx`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -536,7 +547,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/tx/claim-deposit`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       const data = await res.json();
@@ -612,7 +623,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/plans/subscribe`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -660,7 +671,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/plans/reinvest-upgrade`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -692,7 +703,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/wallet/claim-yield-to-wallet`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -725,7 +736,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/wallet/transfer-referral-to-wallet`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ userId })
       });
       return await res.json();
@@ -758,7 +769,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/wallet/transfer-orc-to-wallet`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ userId })
       });
       return await res.json();
@@ -775,7 +786,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/wallet/sync-user-data`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ userId, data })
       });
       return await res.json();
@@ -794,7 +805,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/mining/start-cycle`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -813,7 +824,9 @@ class NeonApiService {
       };
     }
     try {
-      const res = await fetch(`${this.baseUrl}/api/mining/status?userId=${encodeURIComponent(userId)}`);
+      const res = await fetch(`${this.baseUrl}/api/mining/status?userId=${encodeURIComponent(userId)}`, {
+        headers: this.getUserHeaders()
+      });
       return await res.json();
     } catch (err: any) {
       return { success: false, message: err.message };
@@ -854,7 +867,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/wallet/p2p-transfer`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -901,7 +914,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/wallet/withdraw-request`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(params)
       });
       return await res.json();
@@ -926,7 +939,9 @@ class NeonApiService {
     }
 
     try {
-      const res = await fetch(`${this.baseUrl}/api/wallet/history?userId=${encodeURIComponent(userId)}`);
+      const res = await fetch(`${this.baseUrl}/api/wallet/history?userId=${encodeURIComponent(userId)}`, {
+        headers: this.getUserHeaders()
+      });
       const data = await res.json();
       const cleanUid = userId.toUpperCase();
       if (cleanUid.includes('10770') || cleanUid.includes('17255')) {
