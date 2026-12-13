@@ -1794,9 +1794,17 @@ export const App: React.FC = () => {
 
     verifyAndSyncSession();
 
+    // Debounce visibilitychange + focus double-fires and throttle wallet history refreshes
+    let lastFocusSyncAt = Date.now();
+    let lastHistorySyncAt = Date.now();
     const handleFocusSync = () => {
-      if (document.visibilityState === 'visible') {
-        verifyAndSyncSession();
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 30000) return; // 30s cooldown prevents focus+visibilitychange double hits
+      lastFocusSyncAt = now;
+      verifyAndSyncSession();
+      if (now - lastHistorySyncAt >= 60000) {
+        lastHistorySyncAt = now;
         fetchWalletHistory();
       }
     };
@@ -1805,11 +1813,11 @@ export const App: React.FC = () => {
 
     fetchWalletHistory();
 
-    // Periodic sync every 60 seconds when tab is active (pauses when minimized to save D1 reads)
+    // Periodic sync every 2 minutes when tab is active (pauses when minimized to save D1 reads)
     const sessionInterval = setInterval(() => {
       if (document.visibilityState !== 'visible') return;
       verifyAndSyncSession();
-    }, 60000);
+    }, 120000);
 
       // 4. Fetch real referred downlines (L1 + L2 + L3) from Cloudflare D1
       nexoraApi.getDownlines(userName).then((res) => {

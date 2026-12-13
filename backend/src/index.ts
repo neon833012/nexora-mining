@@ -310,9 +310,40 @@ async function verifyUserSession(
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const clientToken = (c.req.header('X-Session-Token') || c.req.header('x-session-token') || bodyToken || bearerToken || '').trim();
 
-  const user = await c.env.DB.prepare(
-    'SELECT * FROM users WHERE UPPER(id) = UPPER(?) OR UPPER(name) = UPPER(?) OR LOWER(email) = LOWER(?) LIMIT 1'
-  ).bind(cleanId, cleanId, cleanId).first() as any;
+  const cleanUpper = cleanId.toUpperCase();
+  const cleanLower = cleanId.toLowerCase();
+
+  // Fast path: 1-row indexed lookup by session_token (avoids OR + UPPER/LOWER full table scans)
+  let user: any = null;
+  if (clientToken && clientToken.startsWith('sess_v2_')) {
+    const byToken = await c.env.DB.prepare(
+      'SELECT * FROM users WHERE session_token = ? LIMIT 1'
+    ).bind(clientToken).first() as any;
+    if (
+      byToken &&
+      (String(byToken.id || '').toUpperCase() === cleanUpper ||
+        String(byToken.name || '').toUpperCase() === cleanUpper ||
+        String(byToken.email || '').toLowerCase() === cleanLower)
+    ) {
+      user = byToken;
+    }
+  }
+
+  if (!user) {
+    user = await c.env.DB.prepare(
+      'SELECT * FROM users WHERE UPPER(id) = ? LIMIT 1'
+    ).bind(cleanUpper).first() as any;
+  }
+  if (!user) {
+    user = await c.env.DB.prepare(
+      'SELECT * FROM users WHERE UPPER(name) = ? LIMIT 1'
+    ).bind(cleanUpper).first() as any;
+  }
+  if (!user && cleanLower.includes('@')) {
+    user = await c.env.DB.prepare(
+      'SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1'
+    ).bind(cleanLower).first() as any;
+  }
 
   if (!user) {
     return { ok: false, res: c.json({ success: false, message: 'User account not found' }, 404) };
@@ -350,6 +381,73 @@ app.onError((err, c) => {
     isMaintenance: false
   }, 500);
 });
+
+// ============================================================================
+// Isolate Memory Caches (Cut repeated D1 reads on static/shared tables)
+// ============================================================================
+const SETTINGS_CACHE_TTL_MS = 300_000; // 5 minutes
+let settingsCache: { data: Record<string, string>; ts: number } | null = null;
+
+function buildDefaultSettingsMap(): Record<string, string> {
+  return {
+    min_deposit: '10.0',
+    min_withdrawal: '2.0',
+    withdrawal_fee_percent: '5.0',
+    p2p_fee_percent: '0.0',
+    vault_address: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
+    vaultWalletAddress: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
+    popup_enabled: 'true',
+    popupEnabled: 'true',
+    popup_image_url: '',
+    popupImageUrl: '',
+    popup_link_url: '',
+    popupLinkUrl: ''
+  };
+}
+
+async function getCachedSettings(db: D1Database): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (settingsCache && now - settingsCache.ts < SETTINGS_CACHE_TTL_MS) {
+    return settingsCache.data;
+  }
+  const { results } = await db.prepare('SELECT key, value FROM platform_settings').all();
+  const settingsMap = buildDefaultSettingsMap();
+  for (const row of results as any[]) {
+    settingsMap[row.key] = row.value;
+    if (row.key === 'vault_address') {
+      settingsMap.vault_address = row.value;
+      settingsMap.vaultWalletAddress = row.value;
+    } else if (row.key === 'popup_image_url') {
+      settingsMap.popupImageUrl = row.value;
+    } else if (row.key === 'popupImageUrl') {
+      settingsMap.popup_image_url = row.value;
+    } else if (row.key === 'popup_link_url') {
+      settingsMap.popupLinkUrl = row.value;
+    } else if (row.key === 'popupLinkUrl') {
+      settingsMap.popup_link_url = row.value;
+    } else if (row.key === 'popup_enabled') {
+      settingsMap.popupEnabled = row.value;
+    } else if (row.key === 'popupEnabled') {
+      settingsMap.popup_enabled = row.value;
+    }
+  }
+  if (settingsMap.vault_address) {
+    settingsMap.vaultWalletAddress = settingsMap.vault_address;
+  }
+  settingsCache = { data: settingsMap, ts: now };
+  return settingsMap;
+}
+
+function invalidateSettingsCache() {
+  settingsCache = null;
+}
+
+const BROADCASTS_CACHE_TTL_MS = 180_000; // 3 minutes
+let broadcastsCache: { data: any[]; ts: number } | null = null;
+
+function invalidateBroadcastsCache() {
+  broadcastsCache = null;
+}
 
 // ============================================================================
 // 1. Root & Health Check Endpoints
@@ -564,7 +662,7 @@ app.post('/api/auth/login', async (c) => {
            SET unclaimed_yield = unclaimed_yield + ?, 
                mining_cycle_started_at = 0, 
                updated_at = CURRENT_TIMESTAMP 
-           WHERE UPPER(user_id) = UPPER(?)`
+           WHERE user_id = ?`
         ).bind(cycleYield, userRecord.id).run();
 
         if (walletRecord) {
@@ -653,9 +751,29 @@ app.get('/api/auth/me', async (c) => {
 
     const cleanId = String(userId).trim();
     const upperId = cleanId.toUpperCase();
-    const userRecord = await c.env.DB.prepare(
-      'SELECT * FROM users WHERE id = ? OR UPPER(id) = ? OR name = ? OR UPPER(name) = ? LIMIT 1'
-    ).bind(cleanId, upperId, cleanId, upperId).first() as any;
+    let userRecord: any = null;
+    if (clientSessionToken && String(clientSessionToken).startsWith('sess_v2_')) {
+      const byToken = await c.env.DB.prepare(
+        'SELECT * FROM users WHERE session_token = ? LIMIT 1'
+      ).bind(String(clientSessionToken).trim()).first() as any;
+      if (
+        byToken &&
+        (String(byToken.id || '').toUpperCase() === upperId ||
+          String(byToken.name || '').toUpperCase() === upperId)
+      ) {
+        userRecord = byToken;
+      }
+    }
+    if (!userRecord) {
+      userRecord = await c.env.DB.prepare(
+        'SELECT * FROM users WHERE UPPER(id) = ? LIMIT 1'
+      ).bind(upperId).first() as any;
+    }
+    if (!userRecord) {
+      userRecord = await c.env.DB.prepare(
+        'SELECT * FROM users WHERE UPPER(name) = ? LIMIT 1'
+      ).bind(upperId).first() as any;
+    }
     if (!userRecord) {
       return c.json({ success: false, message: 'User not found' }, 404);
     }
@@ -689,7 +807,7 @@ app.get('/api/auth/me', async (c) => {
            SET unclaimed_yield = unclaimed_yield + ?, 
                mining_cycle_started_at = 0, 
                updated_at = CURRENT_TIMESTAMP 
-           WHERE UPPER(user_id) = UPPER(?)`
+           WHERE user_id = ?`
         ).bind(cycleYield, userRecord.id).run();
 
         if (walletRecord) {
@@ -869,7 +987,7 @@ app.post('/api/mining/activate-24h', async (c) => {
 
 // In-memory cache for downlines: key = uppercase userId, value = { data, timestamp }
 const downlinesCache = new Map<string, { data: any; timestamp: number }>();
-const DOWNLINES_CACHE_TTL_MS = 60000; // 60 seconds
+const DOWNLINES_CACHE_TTL_MS = 180000; // 3 minutes (cuts repeated full user+wallet scans)
 
 app.get('/api/referrals/downlines', async (c) => {
   try {
@@ -1407,8 +1525,8 @@ app.post('/api/deposit/create-order', async (c) => {
     const effectiveUserId = authCheck.user.id;
 
     const orderId = `DEP-BSC-${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 900)}`;
-    const vaultSetting = await c.env.DB.prepare("SELECT value FROM platform_settings WHERE key = 'vault_address'").first() as any;
-    const vaultAddress = vaultSetting?.value || '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d';
+    const cachedSettings = await getCachedSettings(c.env.DB);
+    const vaultAddress = cachedSettings.vault_address || '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d';
 
     await c.env.DB.prepare(
       `INSERT INTO deposit_orders (order_id, user_id, amount, token, network, vault_address, status) 
@@ -2973,10 +3091,9 @@ app.post('/api/admin/circuit-breaker/toggle', async (c) => {
 
 app.get('/api/admin/overview', async (c) => {
   try {
-    const [usersCount, activeMining, totalWithdrawn, pendingWithdrawals] = await Promise.all([
+    const [usersCount, walletTotals, pendingWithdrawals] = await Promise.all([
       c.env.DB.prepare("SELECT COUNT(*) as count FROM users WHERE (role = 'user' OR role IS NULL OR role = '')").first(),
-      c.env.DB.prepare('SELECT SUM(active_mining_power) as total FROM wallets').first(),
-      c.env.DB.prepare('SELECT SUM(total_withdrawn) as total FROM wallets').first(),
+      c.env.DB.prepare('SELECT SUM(active_mining_power) as totalActive, SUM(total_withdrawn) as totalWithdrawn FROM wallets').first(),
       c.env.DB.prepare('SELECT COUNT(*) as count, SUM(net_amount) as total FROM withdrawal_requests WHERE status = "pending" AND wallet_address NOT LIKE "%P2P%"').first()
     ]);
 
@@ -2984,8 +3101,8 @@ app.get('/api/admin/overview', async (c) => {
       success: true,
       stats: {
         totalUsers: (usersCount as any)?.count || 0,
-        totalActiveMiningPower: (activeMining as any)?.total || 0,
-        totalWithdrawnSettled: (totalWithdrawn as any)?.total || 0,
+        totalActiveMiningPower: (walletTotals as any)?.totalActive || 0,
+        totalWithdrawnSettled: (walletTotals as any)?.totalWithdrawn || 0,
         pendingWithdrawalsCount: (pendingWithdrawals as any)?.count || 0,
         pendingWithdrawalsAmount: (pendingWithdrawals as any)?.total || 0
       }
@@ -3541,119 +3658,23 @@ app.get('/api/admin/deposits', async (c) => {
   }
 });
 
-// Public / Client Get Platform Settings
+// Public / Client Get Platform Settings (5-min isolate cache, invalidated on admin save)
 app.get('/api/settings', async (c) => {
   try {
-    const { results } = await c.env.DB.prepare('SELECT key, value FROM platform_settings').all();
-    const settingsMap: Record<string, string> = {
-      min_deposit: '10.0',
-      min_withdrawal: '2.0',
-      withdrawal_fee_percent: '5.0',
-      p2p_fee_percent: '0.0',
-      vault_address: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
-      vaultWalletAddress: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
-      popup_enabled: 'true',
-      popupEnabled: 'true',
-      popup_image_url: '',
-      popupImageUrl: '',
-      popup_link_url: '',
-      popupLinkUrl: ''
-    };
-    for (const row of results as any[]) {
-      settingsMap[row.key] = row.value;
-      if (row.key === 'vault_address') {
-        settingsMap.vault_address = row.value;
-        settingsMap.vaultWalletAddress = row.value;
-      }
-      if (row.key === 'popup_image_url') {
-        settingsMap.popupImageUrl = row.value;
-      }
-      if (row.key === 'popupImageUrl') {
-        settingsMap.popup_image_url = row.value;
-      }
-      if (row.key === 'popup_link_url') {
-        settingsMap.popupLinkUrl = row.value;
-      }
-      if (row.key === 'popupLinkUrl') {
-        settingsMap.popup_link_url = row.value;
-      }
-      if (row.key === 'popup_enabled') {
-        settingsMap.popupEnabled = row.value;
-      }
-      if (row.key === 'popupEnabled') {
-        settingsMap.popup_enabled = row.value;
-      }
-    }
-    if (settingsMap.vault_address) {
-      settingsMap.vaultWalletAddress = settingsMap.vault_address;
-    }
+    const settingsMap = await getCachedSettings(c.env.DB);
     return c.json({ success: true, settings: settingsMap });
   } catch (err: any) {
     return c.json({
       success: true,
-      settings: {
-        min_deposit: '10.0',
-        min_withdrawal: '2.0',
-        withdrawal_fee_percent: '5.0',
-        vault_address: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
-        vaultWalletAddress: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
-        popup_enabled: 'true',
-        popupEnabled: 'true',
-        popup_image_url: '',
-        popupImageUrl: '',
-        popup_link_url: '',
-        popupLinkUrl: ''
-      }
+      settings: buildDefaultSettingsMap()
     });
   }
 });
 
-// Admin Get Platform Settings
+// Admin Get Platform Settings (shared cached loader)
 app.get('/api/admin/settings', async (c) => {
   try {
-    const { results } = await c.env.DB.prepare('SELECT key, value FROM platform_settings').all();
-    const settingsMap: Record<string, string> = {
-      min_deposit: '10.0',
-      min_withdrawal: '2.0',
-      withdrawal_fee_percent: '5.0',
-      p2p_fee_percent: '0.0',
-      vault_address: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
-      vaultWalletAddress: '0x7a0DeabDCe010736f93886eb3F2ef3BaA727aD5d',
-      popup_enabled: 'true',
-      popupEnabled: 'true',
-      popup_image_url: '',
-      popupImageUrl: '',
-      popup_link_url: '',
-      popupLinkUrl: ''
-    };
-    for (const row of results as any[]) {
-      settingsMap[row.key] = row.value;
-      if (row.key === 'vault_address') {
-        settingsMap.vault_address = row.value;
-        settingsMap.vaultWalletAddress = row.value;
-      }
-      if (row.key === 'popup_image_url') {
-        settingsMap.popupImageUrl = row.value;
-      }
-      if (row.key === 'popupImageUrl') {
-        settingsMap.popup_image_url = row.value;
-      }
-      if (row.key === 'popup_link_url') {
-        settingsMap.popupLinkUrl = row.value;
-      }
-      if (row.key === 'popupLinkUrl') {
-        settingsMap.popup_link_url = row.value;
-      }
-      if (row.key === 'popup_enabled') {
-        settingsMap.popupEnabled = row.value;
-      }
-      if (row.key === 'popupEnabled') {
-        settingsMap.popup_enabled = row.value;
-      }
-    }
-    if (settingsMap.vault_address) {
-      settingsMap.vaultWalletAddress = settingsMap.vault_address;
-    }
+    const settingsMap = await getCachedSettings(c.env.DB);
     return c.json({ success: true, settings: settingsMap });
   } catch (err: any) {
     return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);
@@ -3708,6 +3729,7 @@ app.on(['PUT', 'POST'], '/api/admin/settings', async (c) => {
         await c.env.DB.batch(statements);
       }
     }
+    invalidateSettingsCache();
     return c.json({
       success: true,
       message: 'Platform settings updated successfully in database',
@@ -4349,6 +4371,7 @@ app.post('/api/admin/broadcasts/create', async (c) => {
       INSERT INTO broadcast_announcements (id, title, content, target_audience, sender_admin, created_at)
       VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
     `).bind(bcId, cleanTitle, cleanContent, cleanAudience, cleanSender).run();
+    invalidateBroadcastsCache();
 
     return c.json({
       success: true,
@@ -4367,9 +4390,13 @@ app.post('/api/admin/broadcasts/create', async (c) => {
   }
 });
 
-// 2. Retrieve all broadcasts (ordered newest first)
+// 2. Retrieve all broadcasts (ordered newest first, 3-min isolate cache)
 app.get('/api/broadcasts', async (c) => {
   try {
+    const now = Date.now();
+    if (broadcastsCache && now - broadcastsCache.ts < BROADCASTS_CACHE_TTL_MS) {
+      return c.json({ success: true, broadcasts: broadcastsCache.data, cached: true });
+    }
     await ensureBroadcastsTable(c.env.DB);
     const results = await c.env.DB.prepare(
       'SELECT * FROM broadcast_announcements ORDER BY created_at DESC LIMIT 100'
@@ -4384,6 +4411,7 @@ app.get('/api/broadcasts', async (c) => {
       createdAt: r.created_at
     }));
 
+    broadcastsCache = { data: broadcasts, ts: now };
     return c.json({ success: true, broadcasts });
   } catch (err: any) {
     return c.json({ success: false, message: formatDbErrorMessage(err), broadcasts: [] }, 500);
@@ -4403,6 +4431,7 @@ app.delete('/api/admin/broadcasts/:id', async (c) => {
     }
 
     await c.env.DB.prepare('DELETE FROM broadcast_announcements WHERE id = ?').bind(id).run();
+    invalidateBroadcastsCache();
     return c.json({ success: true, message: 'Broadcast announcement deleted successfully' });
   } catch (err: any) {
     return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);

@@ -191,9 +191,23 @@ CREATE TABLE IF NOT EXISTS broadcast_announcements (
 
 CREATE INDEX IF NOT EXISTS idx_broadcast_audience ON broadcast_announcements(target_audience);
 CREATE INDEX IF NOT EXISTS idx_broadcasts_created ON broadcast_announcements(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admins_session ON admins(session_token);
+CREATE INDEX IF NOT EXISTS idx_admins_lower_email ON admins(LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_reset_tokens_token ON password_reset_tokens(token);
 CREATE INDEX IF NOT EXISTS idx_users_session ON users(session_token);
+CREATE INDEX IF NOT EXISTS idx_users_upper_id ON users(UPPER(id));
+CREATE INDEX IF NOT EXISTS idx_users_upper_name ON users(UPPER(name));
+CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users(LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_users_upper_referral ON users(UPPER(referral_code));
+CREATE INDEX IF NOT EXISTS idx_wallets_upper_uid ON wallets(UPPER(user_id));
 CREATE INDEX IF NOT EXISTS idx_withdrawals_user_created ON withdrawal_requests(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_created ON withdrawal_requests(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_deposits_status_created ON deposit_orders(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deposits_user_created ON deposit_orders(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deposit_lower_txhash ON deposit_orders(LOWER(tx_hash), status);
+CREATE INDEX IF NOT EXISTS idx_claimed_lower_txhash ON claimed_tx_hashes(LOWER(tx_hash));
 CREATE INDEX IF NOT EXISTS idx_contracts_user_status ON mining_contracts(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_contracts_upper_uid_status ON mining_contracts(UPPER(user_id), status);
+CREATE INDEX IF NOT EXISTS idx_tx_upper_user_type_created ON transactions(UPPER(user_id), type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tx_lower_txhash ON transactions(LOWER(tx_hash));
 CREATE INDEX IF NOT EXISTS idx_tickets_created ON support_tickets(created_at DESC);

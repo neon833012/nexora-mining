@@ -1523,7 +1523,7 @@ export const AdminSystemPortal: React.FC<Props> = ({
       if (document.visibilityState === 'visible' && activeTab === 'support') {
         fetchChatsFromD1();
       }
-    }, 30000);
+    }, 60000);
     return () => clearInterval(interval);
   }, [activeTab]);
 
