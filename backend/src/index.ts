@@ -174,7 +174,21 @@ async function syncCloudflareD1Telemetry(env: Env, force = false): Promise<Circu
   return circuitBreakerState;
 }
 
+const BLOCKED_ATTACKER_IPS = new Set([
+  '8.210.182.248'
+]);
+
 app.use('*', async (c, next) => {
+  // 0. Zero-D1-Cost Edge Security Gate: Block Tor exit nodes (T1) and known attacker IPs before any DB query
+  const rawConnectingIp = (c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || '').split(',')[0].trim();
+  const cfCountry = String((c.req.raw as any)?.cf?.country || c.req.header('cf-ipcountry') || '').trim().toUpperCase();
+  if (cfCountry === 'T1' || (rawConnectingIp && BLOCKED_ATTACKER_IPS.has(rawConnectingIp))) {
+    return c.json({
+      success: false,
+      message: 'Access denied by security policy.'
+    }, 403);
+  }
+
   if (c.env?.DB) {
     try {
       await ensureDatabaseSchema(c.env.DB);
@@ -187,7 +201,7 @@ app.use('*', async (c, next) => {
   }
 
   const isAdmin = path.startsWith('/api/admin');
-  const clientIp = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'default-miner';
+  const clientIp = rawConnectingIp || 'default-miner';
 
   // 1. Per-Client Rate Limiter (Protects against brute-force & rogue scripts without blocking CGNAT users)
   const SENSITIVE_RATE_PATHS = new Set([
