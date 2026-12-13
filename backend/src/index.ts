@@ -179,13 +179,14 @@ const BLOCKED_ATTACKER_IPS = new Set([
 ]);
 
 app.use('*', async (c, next) => {
-  // 0. Zero-D1-Cost Edge Security Gate: Block Tor exit nodes (T1) and known attacker IPs before any DB query
+  // 0. Zero-D1-Cost Edge Geo-Fence Gate: Strictly allow India (IN) IPs only; block all outside-India & Tor traffic before any DB query
   const rawConnectingIp = (c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || '').split(',')[0].trim();
+  const hasCfEdgeMeta = Boolean((c.req.raw as any)?.cf) || Boolean(c.req.header('cf-ipcountry'));
   const cfCountry = String((c.req.raw as any)?.cf?.country || c.req.header('cf-ipcountry') || '').trim().toUpperCase();
-  if (cfCountry === 'T1' || (rawConnectingIp && BLOCKED_ATTACKER_IPS.has(rawConnectingIp))) {
+  if ((hasCfEdgeMeta && cfCountry !== 'IN') || cfCountry === 'T1' || (rawConnectingIp && BLOCKED_ATTACKER_IPS.has(rawConnectingIp))) {
     return c.json({
       success: false,
-      message: 'Access denied by security policy.'
+      message: 'Access restricted: Platform access is permitted strictly within India only.'
     }, 403);
   }
 
