@@ -190,3 +190,10 @@ CREATE TABLE IF NOT EXISTS broadcast_announcements (
 );
 
 CREATE INDEX IF NOT EXISTS idx_broadcast_audience ON broadcast_announcements(target_audience);
+CREATE INDEX IF NOT EXISTS idx_broadcasts_created ON broadcast_announcements(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_users_session ON users(session_token);
+CREATE INDEX IF NOT EXISTS idx_withdrawals_user_created ON withdrawal_requests(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_withdrawals_created ON withdrawal_requests(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deposits_status_created ON deposit_orders(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_contracts_user_status ON mining_contracts(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_tickets_created ON support_tickets(created_at DESC);

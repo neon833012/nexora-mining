@@ -1369,7 +1369,7 @@ class NeonApiService {
     try {
       const res = await fetch(`${this.baseUrl}/api/mining/activate-24h`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ userId, sessionToken })
       });
       return await res.json();

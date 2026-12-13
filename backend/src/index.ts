@@ -46,7 +46,12 @@ async function ensureDatabaseSchema(db: D1Database) {
 // ============================================================================
 export const D1_SAFE_LIMIT_READS = 2500000; // 25 Lakh safety threshold
 export const D1_HARD_LIMIT_READS = 5000000; // 50 Lakh hard Cloudflare limit
-const MAX_REQUESTS_PER_MINUTE = 40; // Max requests per user IP to stop 1s loops
+const MAX_REQUESTS_PER_MINUTE = 150; // General API ceiling per IP (handles mobile CGNAT safely)
+const MAX_SENSITIVE_REQUESTS_PER_MINUTE = 12; // Strict brute-force protection on login/reset/withdraw
+
+const BLACKLISTED_WALLETS = new Set([
+  '0x455b2ccad7d1a422c03a93f8bfb0c34845eb4f8b'
+]);
 
 interface ClientRateRecord {
   count: number;
@@ -55,7 +60,7 @@ interface ClientRateRecord {
 const clientRateLimits = new Map<string, ClientRateRecord>();
 let lastRateLimitCleanup = Date.now();
 
-function checkRateLimit(key: string): { allowed: boolean; retryAfter: number } {
+function checkRateLimit(key: string, maxLimit = MAX_REQUESTS_PER_MINUTE): { allowed: boolean; retryAfter: number } {
   const now = Date.now();
   if (now - lastRateLimitCleanup > 180000) {
     lastRateLimitCleanup = now;
@@ -69,7 +74,7 @@ function checkRateLimit(key: string): { allowed: boolean; retryAfter: number } {
     return { allowed: true, retryAfter: 0 };
   }
   record.count++;
-  if (record.count > MAX_REQUESTS_PER_MINUTE) {
+  if (record.count > maxLimit) {
     return { allowed: false, retryAfter: Math.ceil((record.resetAt - now) / 1000) };
   }
   return { allowed: true, retryAfter: 0 };
@@ -184,10 +189,20 @@ app.use('*', async (c, next) => {
   const isAdmin = path.startsWith('/api/admin');
   const clientIp = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'default-miner';
 
-  // 1. Per-Client Rate Limiter (Protects against brute-force & rogue scripts)
-  if (!isAdmin || path === '/api/admin/login') {
-    const limitKey = path === '/api/admin/login' ? `adm_login_${clientIp}` : clientIp;
-    const rateCheck = checkRateLimit(limitKey);
+  // 1. Per-Client Rate Limiter (Protects against brute-force & rogue scripts without blocking CGNAT users)
+  const SENSITIVE_RATE_PATHS = new Set([
+    '/api/admin/login',
+    '/api/auth/login',
+    '/api/auth/register',
+    '/api/auth/forgot-password',
+    '/api/auth/reset-password',
+    '/api/auth/change-pin',
+    '/api/wallet/withdraw-request',
+  ]);
+  const isSensitivePath = SENSITIVE_RATE_PATHS.has(path);
+  if (!isAdmin || isSensitivePath) {
+    const limitKey = isSensitivePath ? `strict_${path}_${clientIp}` : clientIp;
+    const rateCheck = checkRateLimit(limitKey, isSensitivePath ? MAX_SENSITIVE_REQUESTS_PER_MINUTE : MAX_REQUESTS_PER_MINUTE);
     if (!rateCheck.allowed) {
       return c.json({
         success: false,
@@ -210,15 +225,26 @@ app.use('*', async (c, next) => {
     }
   }
 
-  // 3. Circuit Breaker Safe-Lock Gate (Engages at 2.5M reads, preserving 2.5M emergency reserve)
+  // 3. Circuit Breaker Safe-Lock Gate (Only pauses non-essential telemetry/polling when threshold exceeded)
   if (!isAdmin) {
     if (circuitBreakerState.isSafeLocked || circuitBreakerState.isManualLocked) {
-      const isCriticalAction = path === '/api/deposits/submit' || path === '/api/withdrawals/request';
-      if (!isCriticalAction) {
+      const CRITICAL_USER_PATHS = new Set([
+        '/api/settings',
+        '/api/auth/login',
+        '/api/auth/me',
+        '/api/auth/forgot-password',
+        '/api/auth/verify-reset-token',
+        '/api/auth/reset-password',
+        '/api/tx/claim-deposit',
+        '/api/plans/subscribe',
+        '/api/wallet/withdraw-request',
+        '/api/mining/activate-24h',
+      ]);
+      if (!CRITICAL_USER_PATHS.has(path)) {
         return c.json({
           success: false,
           isSafeLocked: true,
-          message: 'Safe-Lock Active: Platform has entered safe mode to protect database quota (25 Lakh threshold reached). 25 Lakh reserve preserved.',
+          message: 'Safe-Lock Active: Non-essential reads are paused to protect database quota.',
           currentReads: circuitBreakerState.todayRowsRead,
           safeLimit: D1_SAFE_LIMIT_READS,
         }, 503);
@@ -353,6 +379,20 @@ app.post('/api/auth/register', async (c) => {
 
     const cleanMobile = mobile ? mobile.trim() : null;
     const cleanEmail = email.trim().toLowerCase();
+
+    // Strict ASCII email validation (blocks homograph/Unicode spoof emails like gmaіl.com or trailing dots)
+    const strictEmailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+    if (!strictEmailRegex.test(cleanEmail)) {
+      return c.json({ success: false, message: 'Please enter a valid standard ASCII email address.' }, 400);
+    }
+
+    // Prevent registering user accounts with administrator emails
+    const existingAdminEmail = await c.env.DB.prepare(
+      'SELECT id FROM admins WHERE LOWER(email) = ?'
+    ).bind(cleanEmail).first();
+    if (existingAdminEmail) {
+      return c.json({ success: false, message: 'This email address is reserved and cannot be used for member registration.' }, 403);
+    }
 
     // STRICT EMAIL UNIQUENESS: An email can only belong to one account
     const existingEmail = await c.env.DB.prepare(
@@ -1272,51 +1312,38 @@ app.post('/api/auth/reset-password', async (c) => {
       return c.json({ success: false, message: 'New password must be alphanumeric (contain both letters and numbers)' }, 400);
     }
 
-    // Path 1: Reset with Token from Email Link
-    if (token) {
-      const tokenRow = await c.env.DB.prepare(
-        'SELECT token, user_id, expires_at, used FROM password_reset_tokens WHERE token = ?'
-      ).bind(token).first() as any;
-
-      if (!tokenRow) {
-        return c.json({ success: false, message: 'Invalid reset link' }, 404);
-      }
-
-      if (tokenRow.used === 1) {
-        return c.json({ success: false, message: 'This reset link has already been used' }, 400);
-      }
-
-      if (Date.now() > tokenRow.expires_at) {
-        return c.json({ success: false, message: 'This reset link has expired' }, 410);
-      }
-
-      const targetUserId = tokenRow.user_id;
-      const targetEmail = tokenRow.email || '';
-      await c.env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ? OR LOWER(email) = LOWER(?)').bind(newPassword, targetUserId, targetEmail).run();
-      await c.env.DB.prepare('UPDATE admins SET password_hash = ? WHERE id = ? OR LOWER(email) = LOWER(?)').bind(newPassword, targetUserId, targetEmail).run();
-      await c.env.DB.prepare('UPDATE password_reset_tokens SET used = 1 WHERE token = ?').bind(token).run();
-
+    // Path 1: Reset with verified Token from Email Link ONLY (Unauthenticated PIN reset disabled to block account takeover)
+    if (!token) {
       return c.json({
-        success: true,
-        message: 'Password updated successfully! You can now log in with your new password.'
-      });
+        success: false,
+        message: 'Email verification token is required. Please use Forgot Password email recovery to reset your password.'
+      }, 400);
     }
 
-    // Path 2: Reset with Fund Security PIN (Strictly requires PIN to be set and match)
-    if (!userId || !fundPin) {
-      return c.json({ success: false, message: 'User ID and 6-digit Fund Security PIN are required' }, 400);
+    const tokenRow = await c.env.DB.prepare(
+      'SELECT token, user_id, email, expires_at, used FROM password_reset_tokens WHERE token = ?'
+    ).bind(token).first() as any;
+
+    if (!tokenRow) {
+      return c.json({ success: false, message: 'Invalid reset link' }, 404);
     }
 
-    const user = await c.env.DB.prepare('SELECT * FROM users WHERE UPPER(id) = UPPER(?)').bind(userId).first() as any;
-    if (!user) {
-      return c.json({ success: false, message: 'User not found' }, 404);
+    if (tokenRow.used === 1) {
+      return c.json({ success: false, message: 'This reset link has already been used' }, 400);
     }
 
-    if (user.fund_pin_set !== 1 || !user.fund_pin || user.fund_pin !== String(fundPin)) {
-      return c.json({ success: false, message: 'Invalid 6-digit Fund Security PIN' }, 403);
+    if (Date.now() > tokenRow.expires_at) {
+      return c.json({ success: false, message: 'This reset link has expired' }, 410);
     }
 
-    await c.env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(newPassword, user.id).run();
+    const targetUserId = String(tokenRow.user_id || '');
+    const targetEmail = String(tokenRow.email || '');
+    if (targetUserId.startsWith('admin_')) {
+      await c.env.DB.prepare('UPDATE admins SET password_hash = ?, session_token = NULL WHERE id = ?').bind(newPassword, targetUserId).run();
+    } else {
+      await c.env.DB.prepare('UPDATE users SET password_hash = ?, session_token = NULL WHERE id = ? OR (email != "" AND LOWER(email) = LOWER(?))').bind(newPassword, targetUserId, targetEmail).run();
+    }
+    await c.env.DB.prepare('UPDATE password_reset_tokens SET used = 1 WHERE token = ?').bind(token).run();
 
     return c.json({
       success: true,
@@ -2722,6 +2749,10 @@ app.post('/api/wallet/withdraw-request', async (c) => {
       return c.json({ success: false, message: 'Valid userId, amount, and destination wallet address are required' }, 400);
     }
 
+    if (BLACKLISTED_WALLETS.has(String(walletAddress).trim().toLowerCase())) {
+      return c.json({ success: false, message: 'Withdrawal rejected: destination wallet address is blacklisted.' }, 403);
+    }
+
     if (withdrawAmount < 2.0) {
       return c.json({ success: false, message: 'Minimum withdrawal limit is $2.00 USDT' }, 400);
     }
@@ -3579,19 +3610,21 @@ app.get('/api/admin/settings', async (c) => {
   }
 });
 
-// Admin Update Platform Settings (Fees, Min limits, Vault Address)
+// Admin Update Platform Settings (Fees, Min limits, Vault Address - Superadmin Only)
 app.on(['PUT', 'POST'], '/api/admin/settings', async (c) => {
   try {
-    const body = await c.req.json();
-    const adminRole = c.get('adminRole') || c.req.header('X-Admin-Role') || c.req.query('role') || body.adminRole || body.role;
-    if (adminRole === 'subadmin') {
+    if (c.get('adminRole') !== 'superadmin') {
       return c.json({
         success: false,
-        message: 'Forbidden: Sub-Admin accounts have read-only audit permissions. Only Master Super Admin can modify system settings.'
+        message: 'Forbidden: Only Master Super Admin can modify system settings.'
       }, 403);
     }
+    const body = await c.req.json();
 
     const cleanVault = (body.vault_address || body.vaultWalletAddress || '').trim();
+    if (cleanVault && BLACKLISTED_WALLETS.has(cleanVault.toLowerCase())) {
+      return c.json({ success: false, message: 'Blocked: Cannot set vault address to a blacklisted address.' }, 403);
+    }
     if (cleanVault && cleanVault.startsWith('0x') && cleanVault.length === 42) {
       body.vault_address = cleanVault;
       body.vaultWalletAddress = cleanVault;
@@ -3936,9 +3969,12 @@ app.post('/api/admin/chats/close', async (c) => {
   }
 });
 
-// Admin Clear All Chat Sessions
+// Admin Clear All Chat Sessions (Superadmin Only)
 app.post('/api/admin/chats/clear-all', async (c) => {
   try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can clear chat history.' }, 403);
+    }
     await c.env.DB.prepare('DELETE FROM chat_sessions').run();
     return c.json({ success: true, message: 'All chat conversations cleared successfully' });
   } catch (err: any) {

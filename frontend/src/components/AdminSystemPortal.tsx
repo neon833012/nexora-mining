@@ -575,11 +575,16 @@ export const AdminSystemPortal: React.FC<Props> = ({
   const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'active' | 'inactive' | 'suspended'>('all');
   const [selectedUserDetail, setSelectedUserDetail] = useState<AdminUserRecord | null>(null);
   const [isRefreshingMiners, setIsRefreshingMiners] = useState(false);
+  const lastUsersTabSyncRef = useRef<number>(0);
 
-  // Auto-refresh miners from live D1 database when switching to Users tab
+  // Auto-refresh miners from live D1 database when switching to Users tab (throttled to avoid loop/quota spikes)
   useEffect(() => {
     if (activeTab === 'users' && onRefreshMiners) {
-      onRefreshMiners();
+      const now = Date.now();
+      if (now - lastUsersTabSyncRef.current > 15000) {
+        lastUsersTabSyncRef.current = now;
+        onRefreshMiners();
+      }
     }
   }, [activeTab, onRefreshMiners]);
 

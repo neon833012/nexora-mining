@@ -1336,6 +1336,11 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const handleRefreshAdminMiners = useCallback(() => {
+    fetchLiveAdminUsers();
+    fetchLiveAdminWithdrawals();
+  }, [fetchLiveAdminUsers, fetchLiveAdminWithdrawals]);
+
   // Live Cloudflare D1 Backend Platform Settings Synchronizer
   const fetchPlatformSettings = useCallback(async () => {
     try {
@@ -5142,10 +5147,7 @@ export const App: React.FC = () => {
             onDeleteUser={handleDeleteUser}
             onPurgeInactiveUsers={handlePurgeInactiveUsers}
             onClearAllUsers={handleClearAllUsers}
-            onRefreshMiners={() => {
-              fetchLiveAdminUsers();
-              fetchLiveAdminWithdrawals();
-            }}
+            onRefreshMiners={handleRefreshAdminMiners}
             onResetAllData={() => {
               // Clear all localStorage keys (keep neon_used_tx_hashes permanently intact)
               const keysToRemove = [
