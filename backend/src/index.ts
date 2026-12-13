@@ -1109,20 +1109,10 @@ app.post('/api/auth/forgot-password', async (c) => {
       return c.json({ success: false, message: 'Please enter a valid email format (e.g. user@gmail.com)' }, 400);
     }
 
-    // STRICT DATABASE CHECK: Check users and admins table
-    let user = await c.env.DB.prepare(
+    // STRICT DATABASE CHECK: Only platform user accounts (admins change password inside Admin Console)
+    const user = await c.env.DB.prepare(
       'SELECT id, name, mobile, email FROM users WHERE LOWER(email) = ?'
     ).bind(cleanEmail).first() as any;
-
-    if (!user || !user.email) {
-      // Check admins table
-      const admin = await c.env.DB.prepare(
-        'SELECT id, name, email, role FROM admins WHERE LOWER(email) = ?'
-      ).bind(cleanEmail).first() as any;
-      if (admin && admin.email) {
-        user = { id: admin.id, name: admin.name, email: admin.email, role: admin.role };
-      }
-    }
 
     if (!user || !user.email) {
       return c.json({
@@ -3284,6 +3274,51 @@ app.post('/api/admin/logout', async (c) => {
       ).bind(adminId, adminId, adminId).run();
     }
     return c.json({ success: true, message: 'Admin session terminated.' });
+  } catch (err: any) {
+    return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);
+  }
+});
+
+// Change Super Admin Password (Authenticated inside Admin Portal using current password)
+app.post('/api/admin/change-password', async (c) => {
+  try {
+    if (c.get('adminRole') !== 'superadmin') {
+      return c.json({ success: false, message: 'Forbidden: Only Super Admin can update the master password.' }, 403);
+    }
+    const adminId = c.get('adminId');
+    const body = await c.req.json();
+    const currentPassword = String(body.currentPassword || '').trim();
+    const newPassword = String(body.newPassword || '').trim();
+
+    if (!currentPassword || !newPassword) {
+      return c.json({ success: false, message: 'Current password and new password are required.' }, 400);
+    }
+    if (newPassword.length < 8 || !/[a-zA-Z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+      return c.json({ success: false, message: 'New password must be at least 8 characters and contain both letters and numbers.' }, 400);
+    }
+    const WEAK_ADMIN_PASSWORDS = new Set(['123456', 'admin12345', 'admin123456', 'subadmin123', 'password', 'password123']);
+    if (WEAK_ADMIN_PASSWORDS.has(newPassword.toLowerCase())) {
+      return c.json({ success: false, message: 'Please choose a stronger password (common defaults are blocked).' }, 400);
+    }
+
+    const adminRow = await c.env.DB.prepare(
+      'SELECT id, email, password_hash FROM admins WHERE id = ? LIMIT 1'
+    ).bind(adminId).first() as any;
+
+    if (!adminRow || !adminRow.password_hash || adminRow.password_hash !== currentPassword) {
+      return c.json({ success: false, message: 'Current password is incorrect.' }, 401);
+    }
+
+    const rotatedToken = 'adm_v2_' + Date.now() + '_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    await c.env.DB.prepare(
+      'UPDATE admins SET password_hash = ?, session_token = ?, last_active = CURRENT_TIMESTAMP WHERE id = ?'
+    ).bind(newPassword, rotatedToken, adminRow.id).run();
+
+    return c.json({
+      success: true,
+      sessionToken: rotatedToken,
+      message: 'Super Admin password updated successfully. All previous sessions have been invalidated.'
+    });
   } catch (err: any) {
     return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);
   }

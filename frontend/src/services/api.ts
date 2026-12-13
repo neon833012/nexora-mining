@@ -1480,6 +1480,22 @@ class NeonApiService {
     }
   }
 
+  async adminChangePassword(params: { currentPassword: string; newPassword: string }) {
+    if (this.isLocalHost()) {
+      return { success: true, message: 'Password updated locally.' };
+    }
+    try {
+      const res = await fetch(`${this.baseUrl}/api/admin/change-password`, {
+        method: 'POST',
+        headers: this.getAdminHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(params)
+      });
+      return await res.json();
+    } catch (err: any) {
+      return { success: false, message: err.message };
+    }
+  }
+
   async createSupportTicket(params: {
     userId: string;
     userName: string;

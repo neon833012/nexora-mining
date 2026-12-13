@@ -212,11 +212,13 @@ export const AdminSystemPortal: React.FC<Props> = ({
   const [adminLoginError, setAdminLoginError] = useState<string | null>(null);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
 
-  // Admin Forgot Password State
-  const [showAdminForgotPassword, setShowAdminForgotPassword] = useState(false);
-  const [forgotPasswordEmail, setForgotPasswordEmail] = useState('');
-  const [forgotPasswordStatus, setForgotPasswordStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
-  const [isSendingResetEmail, setIsSendingResetEmail] = useState(false);
+  // In-Portal Change Super Admin Password State
+  const [currentAdminPass, setCurrentAdminPass] = useState('');
+  const [newAdminPass, setNewAdminPass] = useState('');
+  const [confirmAdminPass, setConfirmAdminPass] = useState('');
+  const [showAdminPassFields, setShowAdminPassFields] = useState(false);
+  const [isUpdatingAdminPass, setIsUpdatingAdminPass] = useState(false);
+  const [adminPassStatus, setAdminPassStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -267,39 +269,50 @@ export const AdminSystemPortal: React.FC<Props> = ({
       return;
     }
 
-    setAdminLoginError('Invalid Email/Username or Password. Verify your credentials or use "Forgot Password?" to reset.');
+    setAdminLoginError('Invalid Email/Username or Password. Please verify your credentials.');
     setIsAuthenticating(false);
   };
 
-  const handleAdminForgotPassword = async (e: React.FormEvent) => {
+  const handleAdminPasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    const email = forgotPasswordEmail.trim().toLowerCase();
-    if (!email) {
-      setForgotPasswordStatus({ type: 'error', message: 'Please enter your registered email address.' });
+    setAdminPassStatus(null);
+    const cur = currentAdminPass.trim();
+    const nxt = newAdminPass.trim();
+    const cnf = confirmAdminPass.trim();
+
+    if (!cur || !nxt || !cnf) {
+      setAdminPassStatus({ type: 'error', message: 'Please fill all password fields.' });
       return;
     }
-    setIsSendingResetEmail(true);
-    setForgotPasswordStatus(null);
+    if (nxt !== cnf) {
+      setAdminPassStatus({ type: 'error', message: 'New password and confirmation do not match.' });
+      return;
+    }
+    if (nxt.length < 8 || !/[a-zA-Z]/.test(nxt) || !/[0-9]/.test(nxt)) {
+      setAdminPassStatus({ type: 'error', message: 'New password must be at least 8 characters and include both letters and numbers.' });
+      return;
+    }
+
+    setIsUpdatingAdminPass(true);
     try {
-      const res = await nexoraApi.forgotPassword(email);
+      const res = await nexoraApi.adminChangePassword({ currentPassword: cur, newPassword: nxt });
       if (res && res.success) {
-        setForgotPasswordStatus({
-          type: 'success',
-          message: `✓ Reset authorization link dispatched to ${email}! Check your inbox (or spam) to set a new password.`
-        });
+        if (res.sessionToken) {
+          try {
+            localStorage.setItem('neon_admin_session_token', res.sessionToken);
+          } catch {}
+        }
+        setCurrentAdminPass('');
+        setNewAdminPass('');
+        setConfirmAdminPass('');
+        setAdminPassStatus({ type: 'success', message: res.message || '✓ Password updated successfully!' });
       } else {
-        setForgotPasswordStatus({
-          type: 'error',
-          message: res?.message || 'Unable to dispatch recovery email. Verify the registered address.'
-        });
+        setAdminPassStatus({ type: 'error', message: res?.message || 'Unable to update password.' });
       }
     } catch (err: any) {
-      setForgotPasswordStatus({
-        type: 'error',
-        message: err?.message || 'Network error while dispatching recovery email.'
-      });
+      setAdminPassStatus({ type: 'error', message: err?.message || 'Network error while updating password.' });
     } finally {
-      setIsSendingResetEmail(false);
+      setIsUpdatingAdminPass(false);
     }
   };
 
@@ -2046,76 +2059,17 @@ export const AdminSystemPortal: React.FC<Props> = ({
             </div>
             <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 text-[10px] font-mono font-bold uppercase mb-2">
               <Shield className="w-3 h-3" />
-              <span>{showAdminForgotPassword ? 'Password Recovery' : 'Neon Administration Portal'}</span>
+              <span>Neon Administration Portal</span>
             </div>
             <h2 className="text-xl font-black text-white tracking-wide">
-              {showAdminForgotPassword ? 'RESET ADMIN PASSWORD' : 'ADMINISTRATOR LOGIN'}
+              ADMINISTRATOR LOGIN
             </h2>
             <p className="text-xs text-[#94A3B8] mt-1">
-              {showAdminForgotPassword
-                ? 'Enter your registered Super Admin or Sub-Admin email to receive a password reset link.'
-                : 'Authorised access only. Please provide your master administrator credentials.'}
+              Authorised access only. Please provide your master administrator credentials.
             </p>
           </div>
 
-          {showAdminForgotPassword ? (
-            /* Forgot Password Form */
-            <form onSubmit={handleAdminForgotPassword} className="space-y-4">
-              {forgotPasswordStatus && (
-                <div className={`p-3 rounded-xl text-xs flex items-center gap-2 animate-fadeIn ${
-                  forgotPasswordStatus.type === 'success'
-                    ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300'
-                    : 'bg-red-500/15 border border-red-500/40 text-red-300'
-                }`}>
-                  {forgotPasswordStatus.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                  )}
-                  <span>{forgotPasswordStatus.message}</span>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-[11px] font-bold text-[#94A3B8] uppercase tracking-wider mb-1.5">
-                  Registered Admin / Sub-Admin Email
-                </label>
-                <div className="relative">
-                  <input
-                    type="email"
-                    value={forgotPasswordEmail}
-                    onChange={(e) => setForgotPasswordEmail(e.target.value)}
-                    placeholder="e.g. neon83301@gmail.com"
-                    autoFocus
-                    required
-                    className="w-full h-11 px-3.5 rounded-xl bg-[#050C18] border border-[#162942] text-white text-sm font-mono placeholder:text-gray-600 focus:outline-none focus:border-[#00F0FF] focus:ring-1 focus:ring-[#00F0FF] transition-all"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={isSendingResetEmail}
-                className="w-full h-11 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#00F0FF] hover:from-[#0369A1] hover:to-[#00D0DF] text-[#021024] font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(0,240,255,0.3)] active:scale-95 transition-all cursor-pointer disabled:opacity-50"
-              >
-                <Send className="w-4 h-4" />
-                <span>{isSendingResetEmail ? 'SENDING RESET LINK...' : 'DISPATCH RESET LINK TO EMAIL'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAdminForgotPassword(false);
-                  setForgotPasswordStatus(null);
-                }}
-                className="w-full py-2 rounded-xl bg-transparent hover:bg-[#0E1B2E] text-cyan-400 hover:text-white text-xs font-semibold transition-all cursor-pointer"
-              >
-                ← Back to Admin Login
-              </button>
-            </form>
-          ) : (
-            /* Login Form */
-            <form onSubmit={handleAdminLogin} className="space-y-4">
+          <form onSubmit={handleAdminLogin} className="space-y-4">
               {/* Session Terminated Notice (another device or inactivity) */}
               {sessionTerminatedMsg && (
                 <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs flex items-center gap-2 animate-fadeIn">
@@ -2153,17 +2107,6 @@ export const AdminSystemPortal: React.FC<Props> = ({
                   <label className="text-[11px] font-bold text-[#94A3B8] uppercase tracking-wider">
                     Password
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowAdminForgotPassword(true);
-                      setForgotPasswordStatus(null);
-                      setForgotPasswordEmail(adminLoginId.includes('@') ? adminLoginId : 'neon83301@gmail.com');
-                    }}
-                    className="text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 transition-colors cursor-pointer"
-                  >
-                    Forgot Password?
-                  </button>
                 </div>
                 <div className="relative">
                   <input
@@ -2203,7 +2146,6 @@ export const AdminSystemPortal: React.FC<Props> = ({
                 ← Return to Miner Web App
               </button>
             </form>
-          )}
         </div>
       </div>
     );
@@ -5521,6 +5463,76 @@ export const AdminSystemPortal: React.FC<Props> = ({
                   </div>
                 </div>
 
+                {isSuperadmin && (
+                  <div className="pt-4 border-t border-[#14233C]">
+                    <div className="flex items-center justify-between mb-3">
+                      <div className="flex items-center gap-2">
+                        <KeyRound className="w-4 h-4 text-amber-400" />
+                        <h4 className="text-xs font-bold text-white">Change Super Admin Master Password</h4>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowAdminPassFields(!showAdminPassFields)}
+                        className="text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                      >
+                        {showAdminPassFields ? 'Hide Passwords' : 'Show Passwords'}
+                      </button>
+                    </div>
+                    <form onSubmit={handleAdminPasswordChange} className="space-y-3 max-w-md">
+                      {adminPassStatus && (
+                        <div className={`p-2.5 rounded-xl text-xs flex items-center gap-2 ${
+                          adminPassStatus.type === 'success'
+                            ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300'
+                            : 'bg-red-500/15 border border-red-500/40 text-red-300'
+                        }`}>
+                          {adminPassStatus.type === 'success' ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                          ) : (
+                            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                          )}
+                          <span>{adminPassStatus.message}</span>
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-[11px] text-gray-400 mb-1">Current Password</label>
+                        <input
+                          type={showAdminPassFields ? 'text' : 'password'}
+                          value={currentAdminPass}
+                          onChange={(e) => setCurrentAdminPass(e.target.value)}
+                          placeholder="Enter current password"
+                          className="w-full p-2.5 rounded-xl bg-[#040812] border border-[#14233C] font-mono text-xs text-white focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-gray-400 mb-1">New Password (min 8 chars, letters + numbers)</label>
+                        <input
+                          type={showAdminPassFields ? 'text' : 'password'}
+                          value={newAdminPass}
+                          onChange={(e) => setNewAdminPass(e.target.value)}
+                          placeholder="Enter new strong password"
+                          className="w-full p-2.5 rounded-xl bg-[#040812] border border-[#14233C] font-mono text-xs text-white focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-gray-400 mb-1">Confirm New Password</label>
+                        <input
+                          type={showAdminPassFields ? 'text' : 'password'}
+                          value={confirmAdminPass}
+                          onChange={(e) => setConfirmAdminPass(e.target.value)}
+                          placeholder="Re-enter new password"
+                          className="w-full p-2.5 rounded-xl bg-[#040812] border border-[#14233C] font-mono text-xs text-white focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={isUpdatingAdminPass}
+                        className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-black text-xs cursor-pointer disabled:opacity-50"
+                      >
+                        {isUpdatingAdminPass ? 'Updating Password...' : 'Update Master Password'}
+                      </button>
+                    </form>
+                  </div>
+                )}
 
               </div>
             </div>
