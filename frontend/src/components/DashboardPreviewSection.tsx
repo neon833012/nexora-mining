@@ -18,10 +18,17 @@ import {
   LogOut,
   User,
   Copy,
-  Check
+  Check,
+  KeyRound,
+  AlertCircle,
+  Eye,
+  EyeOff,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 import { TeamTurnover } from '../types/mining';
 import { MINING_PLANS, getPlanForAmount } from '../data/miningPlans';
+import { nexoraApi } from '../services/api';
 
 interface Props {
   // Balances
@@ -72,6 +79,7 @@ interface Props {
   onCompoundSingleDay: () => void;
   onNavigateToReferral?: () => void;
   onLogout?: () => void;
+  onPasswordChanged?: (message: string) => void;
 }
 
 export const DashboardPreviewSection: React.FC<Props> = ({
@@ -109,7 +117,8 @@ export const DashboardPreviewSection: React.FC<Props> = ({
   onToggleMining,
   onCompoundSingleDay,
   onNavigateToReferral,
-  onLogout
+  onLogout,
+  onPasswordChanged
 }) => {
   // Random Data Center campus assigned per session / login (strictly the 4 home data centers)
   const [activeCampus, setActiveCampus] = useState(() => {
@@ -123,6 +132,76 @@ export const DashboardPreviewSection: React.FC<Props> = ({
   });
 
   const [isReinvesting, setIsReinvesting] = useState(false);
+
+  // In-Dashboard Change Login Password State (Current Password -> New Password)
+  const [showChangePassCard, setShowChangePassCard] = useState(false);
+  const [currentPassInput, setCurrentPassInput] = useState('');
+  const [newPassInput, setNewPassInput] = useState('');
+  const [confirmPassInput, setConfirmPassInput] = useState('');
+  const [showPassFields, setShowPassFields] = useState(false);
+  const [isUpdatingPass, setIsUpdatingPass] = useState(false);
+  const [passStatus, setPassStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    setCurrentPassInput('');
+    setNewPassInput('');
+    setConfirmPassInput('');
+    setPassStatus(null);
+    setShowChangePassCard(false);
+  }, [userName]);
+
+  const handleUserPasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPassStatus(null);
+    const cur = currentPassInput.trim();
+    const nxt = newPassInput.trim();
+    const cnf = confirmPassInput.trim();
+
+    if (!cur || !nxt || !cnf) {
+      setPassStatus({ type: 'error', message: 'Please fill in current password, new password, and confirmation.' });
+      return;
+    }
+    if (nxt !== cnf) {
+      setPassStatus({ type: 'error', message: 'New password and confirmation do not match.' });
+      return;
+    }
+    if (nxt.length < 6 || !/[a-zA-Z]/.test(nxt) || !/[0-9]/.test(nxt)) {
+      setPassStatus({ type: 'error', message: 'New password must be at least 6 characters and contain both letters and numbers.' });
+      return;
+    }
+    if (nxt === cur) {
+      setPassStatus({ type: 'error', message: 'New password must be different from your current password.' });
+      return;
+    }
+
+    setIsUpdatingPass(true);
+    try {
+      const res = await nexoraApi.changePassword({
+        userId: userName,
+        currentPassword: cur,
+        newPassword: nxt
+      });
+      if (res && res.success) {
+        if (res.sessionToken) {
+          try {
+            localStorage.setItem('neon_session_token', res.sessionToken);
+          } catch {}
+        }
+        setCurrentPassInput('');
+        setNewPassInput('');
+        setConfirmPassInput('');
+        const okMsg = res.message || 'Login password updated successfully!';
+        setPassStatus({ type: 'success', message: okMsg });
+        onPasswordChanged?.(`🔒 ${okMsg}`);
+      } else {
+        setPassStatus({ type: 'error', message: res?.message || 'Unable to update login password.' });
+      }
+    } catch (err: any) {
+      setPassStatus({ type: 'error', message: err?.message || 'Network error while updating password.' });
+    } finally {
+      setIsUpdatingPass(false);
+    }
+  };
 
   useEffect(() => {
     const centers = [
@@ -655,6 +734,124 @@ export const DashboardPreviewSection: React.FC<Props> = ({
             </p>
           </div>
         </div>
+      </div>
+
+      {/* Account Security: Change Login Password */}
+      <div className="rounded-2xl bg-[#071120] border border-[#172B47] overflow-hidden shadow-lg">
+        <button
+          type="button"
+          onClick={() => {
+            setShowChangePassCard(!showChangePassCard);
+            setPassStatus(null);
+          }}
+          className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-[#0B192E] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-[#00F0FF]/10 border border-[#00F0FF]/30 flex items-center justify-center text-[#00F0FF] shrink-0">
+              <KeyRound className="w-4 h-4" />
+            </div>
+            <div>
+              <h4 className="text-[13.5px] font-black text-white">Change Login Password</h4>
+              <p className="text-[11px] text-[#94A3B8]">
+                Update your account password securely using your current password
+              </p>
+            </div>
+          </div>
+          {showChangePassCard ? (
+            <ChevronUp className="w-4 h-4 text-[#94A3B8] shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-[#00F0FF] shrink-0" />
+          )}
+        </button>
+
+        {showChangePassCard && (
+          <div className="px-4 pb-4 pt-2 border-t border-[#14233C]">
+            <div className="flex items-center justify-between mb-3">
+              <span className="text-[10.5px] font-bold uppercase tracking-wider text-[#64748B]">
+                Account ID: <span className="text-[#00F0FF] font-mono">{userName}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowPassFields(!showPassFields)}
+                className="flex items-center gap-1 text-[11px] font-semibold text-[#38BDF8] hover:text-[#00F0FF] cursor-pointer"
+              >
+                {showPassFields ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{showPassFields ? 'Hide Passwords' : 'Show Passwords'}</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleUserPasswordChange} className="space-y-3 max-w-md">
+              {passStatus && (
+                <div
+                  className={`p-2.5 rounded-xl text-[12px] flex items-center gap-2 ${
+                    passStatus.type === 'success'
+                      ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300'
+                      : 'bg-red-500/15 border border-red-500/40 text-red-300'
+                  }`}
+                >
+                  {passStatus.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  )}
+                  <span>{passStatus.message}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] text-[#94A3B8] mb-1">Current Password</label>
+                <input
+                  type={showPassFields ? 'text' : 'password'}
+                  value={currentPassInput}
+                  onChange={(e) => {
+                    setCurrentPassInput(e.target.value);
+                    if (passStatus) setPassStatus(null);
+                  }}
+                  placeholder="Enter current password"
+                  className="w-full p-2.5 rounded-xl bg-[#040812] border border-[#162740] font-mono text-[12.5px] text-white focus:outline-none focus:border-[#00F0FF]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-[#94A3B8] mb-1">
+                  New Password (min 6 chars, letters + numbers)
+                </label>
+                <input
+                  type={showPassFields ? 'text' : 'password'}
+                  value={newPassInput}
+                  onChange={(e) => {
+                    setNewPassInput(e.target.value);
+                    if (passStatus) setPassStatus(null);
+                  }}
+                  placeholder="Enter new password (e.g. Pass123)"
+                  className="w-full p-2.5 rounded-xl bg-[#040812] border border-[#162740] font-mono text-[12.5px] text-white focus:outline-none focus:border-[#00F0FF]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-[#94A3B8] mb-1">Confirm New Password</label>
+                <input
+                  type={showPassFields ? 'text' : 'password'}
+                  value={confirmPassInput}
+                  onChange={(e) => {
+                    setConfirmPassInput(e.target.value);
+                    if (passStatus) setPassStatus(null);
+                  }}
+                  placeholder="Re-enter new password"
+                  className="w-full p-2.5 rounded-xl bg-[#040812] border border-[#162740] font-mono text-[12.5px] text-white focus:outline-none focus:border-[#00F0FF]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isUpdatingPass}
+                className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#00F0FF] text-[#021326] font-black text-[12.5px] hover:brightness-110 transition-all cursor-pointer disabled:opacity-50"
+              >
+                {isUpdatingPass ? 'Updating Password...' : 'Update Login Password'}
+              </button>
+            </form>
+          </div>
+        )}
       </div>
 
       {/* Dedicated Sign Out / Logout Button at bottom of Dashboard */}

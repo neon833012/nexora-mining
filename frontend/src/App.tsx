@@ -4311,6 +4311,7 @@ export const App: React.FC = () => {
                 onClaimInterestToWallet={handleClaimInterestToWallet}
                 onNavigateToReferral={() => navigateTo('referral')}
                 onLogout={handleLogout}
+                onPasswordChanged={(msg) => showToast(msg)}
               />
             )}
           </div>

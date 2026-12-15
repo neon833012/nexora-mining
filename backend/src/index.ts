@@ -211,6 +211,7 @@ app.use('*', async (c, next) => {
     '/api/auth/register',
     '/api/auth/forgot-password',
     '/api/auth/reset-password',
+    '/api/auth/change-password',
     '/api/auth/change-pin',
     '/api/wallet/withdraw-request',
   ]);
@@ -250,6 +251,7 @@ app.use('*', async (c, next) => {
         '/api/auth/forgot-password',
         '/api/auth/verify-reset-token',
         '/api/auth/reset-password',
+        '/api/auth/change-password',
         '/api/tx/claim-deposit',
         '/api/plans/subscribe',
         '/api/wallet/withdraw-request',
@@ -296,6 +298,13 @@ app.use('*', async (c, next) => {
 
   await next();
 });
+
+function generateSecureToken(prefix: string, byteLen = 16): string {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}_${Date.now()}_${hex}`;
+}
 
 async function verifyUserSession(
   c: any,
@@ -474,7 +483,8 @@ app.get('/api/health', (c) => {
 app.post('/api/auth/register', async (c) => {
   try {
     const body = await c.req.json();
-    const { name, mobile, email, password, fundPin = '123456', uplineCode } = body;
+    const { name, mobile, email, fundPin = '123456', uplineCode } = body;
+    const password = String(body.password || '').trim();
 
     if (!password) {
       return c.json({ success: false, message: 'Password is required' }, 400);
@@ -539,7 +549,7 @@ app.post('/api/auth/register', async (c) => {
       ? name.trim()
       : userId;
 
-    const sessionToken = `sess_v2_${Date.now()}_${Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('')}`;
+    const sessionToken = generateSecureToken('sess_v2');
 
     // Insert user and initialize wallet atomically (fund_pin_set defaults to 0 so every new ID MUST create their Fund Password)
     await c.env.DB.batch([
@@ -614,10 +624,12 @@ app.post('/api/auth/login', async (c) => {
     let userRecord = await c.env.DB.prepare(`
       SELECT * FROM users 
       WHERE id = ? OR UPPER(id) = ? OR email = ? OR LOWER(email) = ? OR name = ? OR LOWER(name) = ?
+      ORDER BY CASE WHEN UPPER(id) = ? THEN 0 WHEN LOWER(email) = ? THEN 1 ELSE 2 END
       LIMIT 1
-    `).bind(upperId, upperId, lowerId, lowerId, cleanId, lowerId).first() as any;
+    `).bind(upperId, upperId, lowerId, lowerId, cleanId, lowerId, upperId, lowerId).first() as any;
 
-    if (!userRecord || userRecord.password_hash !== password) {
+    const storedPassword = String(userRecord?.password_hash || '').trim();
+    if (!userRecord || !storedPassword || storedPassword !== password) {
       return c.json({ success: false, message: 'Invalid Email/Username or Password. Please check your credentials.' }, 401);
     }
 
@@ -726,7 +738,7 @@ app.post('/api/auth/login', async (c) => {
     };
 
     // Generate new unique session token to enforce SINGLE ACTIVE SESSION
-    const newSessionToken = `sess_v2_${Date.now()}_${Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('')}`;
+    const newSessionToken = generateSecureToken('sess_v2');
     await c.env.DB.prepare('UPDATE users SET session_token = ?, last_login = CURRENT_TIMESTAMP WHERE id = ?').bind(newSessionToken, userRecord.id).run();
 
     return c.json({
@@ -1254,7 +1266,7 @@ app.post('/api/auth/forgot-password', async (c) => {
       }, 404);
     }
 
-    const resetToken = `rst_${Date.now()}_${Math.random().toString(36).substring(2, 10)}_${user.id}`;
+    const resetToken = `${generateSecureToken('rst', 12)}_${user.id}`;
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes expiration
 
     // Store in D1 password_reset_tokens
@@ -1268,7 +1280,7 @@ app.post('/api/auth/forgot-password', async (c) => {
     // Dispatch real email via Resend API
     let emailSent = false;
     let resendError: string | null = null;
-    const resendApiKey = c.env.RESEND_API_KEY || atob('cmVfWUpSYUxyUUpfRVNUZGhtRExvMmRtM0dIRk1MM0p3cjZD');
+    const resendApiKey = (c.env.RESEND_API_KEY || '').trim();
 
     if (resendApiKey && user.email) {
       try {
@@ -1369,7 +1381,9 @@ app.post('/api/auth/forgot-password', async (c) => {
     if (!emailSent) {
       return c.json({
         success: false,
-        message: resendError ? `Email dispatch error: ${resendError}` : 'Unable to dispatch recovery email. Please verify your email service.'
+        message: resendError
+          ? `Email dispatch error: ${resendError}`
+          : 'Password recovery email service is not configured. Please sign in and change your password from Dashboard, or contact support.'
       }, 400);
     }
 
@@ -1424,7 +1438,8 @@ app.get('/api/auth/verify-reset-token', async (c) => {
 app.post('/api/auth/reset-password', async (c) => {
   try {
     const body = await c.req.json();
-    const { token, userId, newPassword, fundPin } = body;
+    const { token, userId, fundPin } = body;
+    const newPassword = String(body.newPassword || '').trim();
 
     if (!newPassword || newPassword.length < 6) {
       return c.json({ success: false, message: 'New password must be at least 6 characters' }, 400);
@@ -1490,7 +1505,7 @@ app.post('/api/auth/change-pin', async (c) => {
     if (!authCheck.ok) return authCheck.res;
     const user = authCheck.user;
 
-    if (password && user.password_hash !== password) {
+    if (password && String(user.password_hash || '').trim() !== String(password).trim()) {
       return c.json({ success: false, message: 'Incorrect login password' }, 403);
     }
     if (user.fund_pin_set === 1 && user.fund_pin && user.fund_pin !== String(oldPin || '')) {
@@ -1502,6 +1517,49 @@ app.post('/api/auth/change-pin', async (c) => {
     return c.json({
       success: true,
       message: '6-digit Fund PIN updated successfully.'
+    });
+  } catch (err: any) {
+    return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);
+  }
+});
+
+// Change Login Password (Authenticated inside Member Dashboard using current password)
+app.post('/api/auth/change-password', async (c) => {
+  try {
+    const body = await c.req.json();
+    const userId = String(body.userId || '').trim();
+    const currentPassword = String(body.currentPassword || '').trim();
+    const newPassword = String(body.newPassword || '').trim();
+    const sessionToken = body.sessionToken ? String(body.sessionToken).trim() : undefined;
+
+    if (!userId || !currentPassword || !newPassword) {
+      return c.json({ success: false, message: 'Current password and new password are required.' }, 400);
+    }
+    if (newPassword.length < 6 || !/[a-zA-Z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+      return c.json({ success: false, message: 'New password must be at least 6 characters and contain both letters and numbers.' }, 400);
+    }
+    if (newPassword === currentPassword) {
+      return c.json({ success: false, message: 'New password must be different from your current password.' }, 400);
+    }
+
+    const authCheck = await verifyUserSession(c, userId, sessionToken);
+    if (!authCheck.ok) return authCheck.res;
+    const user = authCheck.user;
+
+    const storedPassword = String(user.password_hash || '').trim();
+    if (!storedPassword || storedPassword !== currentPassword) {
+      return c.json({ success: false, message: 'Current password is incorrect.' }, 401);
+    }
+
+    const rotatedToken = generateSecureToken('sess_v2');
+    await c.env.DB.prepare(
+      'UPDATE users SET password_hash = ?, session_token = ? WHERE id = ?'
+    ).bind(newPassword, rotatedToken, user.id).run();
+
+    return c.json({
+      success: true,
+      sessionToken: rotatedToken,
+      message: 'Login password updated successfully!'
     });
   } catch (err: any) {
     return c.json({ success: false, message: formatDbErrorMessage(err) }, 500);
@@ -3328,7 +3386,7 @@ app.post('/api/admin/login', async (c) => {
     }
 
     // Generate brand new v2 unique session token (Invalidates any previous/stolen session!)
-    const newSessionToken = 'adm_v2_' + Date.now() + '_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    const newSessionToken = generateSecureToken('adm_v2');
 
     await c.env.DB.prepare(
       'UPDATE admins SET session_token = ?, last_active = CURRENT_TIMESTAMP WHERE id = ?'
@@ -3441,7 +3499,7 @@ app.post('/api/admin/change-password', async (c) => {
       return c.json({ success: false, message: 'Current password is incorrect.' }, 401);
     }
 
-    const rotatedToken = 'adm_v2_' + Date.now() + '_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    const rotatedToken = generateSecureToken('adm_v2');
     await c.env.DB.prepare(
       'UPDATE admins SET password_hash = ?, session_token = ?, last_active = CURRENT_TIMESTAMP WHERE id = ?'
     ).bind(newPassword, rotatedToken, adminRow.id).run();

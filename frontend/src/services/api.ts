@@ -436,6 +436,26 @@ class NeonApiService {
     }
   }
 
+  async changePassword(params: { userId: string; currentPassword: string; newPassword: string }) {
+    if (this.isLocalHost()) {
+      return { success: true, message: 'Login password updated successfully!' };
+    }
+    try {
+      const res = await fetch(`${this.baseUrl}/api/auth/change-password`, {
+        method: 'POST',
+        headers: this.getUserHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(params)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { success: false, message: this.sanitizeApiErrorMessage(data.message || `Password update failed (${res.status})`) };
+      }
+      return data;
+    } catch (err: any) {
+      return { success: false, message: this.sanitizeApiErrorMessage(err.message) };
+    }
+  }
+
   // ==========================================================================
   // BEP-20 Deposits & On-Chain Verification
   // ==========================================================================
